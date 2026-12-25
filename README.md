@@ -104,7 +104,7 @@ It's written in Rust, with plain HTML, CSS and JavaScript for the panel. You nee
 | `cargo run -p rustbox-stress` | thousands of files, random changes and sudden kills (first run `cargo build --release -p rust-box`) |
 | `./scripts/build.ps1` | builds `dist/` for this system, as in a release |
 
-To release, set the version in `Cargo.toml` and push a tag like `v0.9.0`: GitHub Actions tests, builds and leaves a draft with the text from `.github/NOTES.md`. `0.x` versions are marked as pre-releases.
+To release, set the version in `Cargo.toml` and push a tag like `v0.10.0`: GitHub Actions tests, builds and leaves a draft with the text from `.github/NOTES.md`. `0.x` versions are marked as pre-releases.
 
 ```
 crates/rust-box    the program people use

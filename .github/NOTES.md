@@ -10,6 +10,10 @@ Rust Box keeps one folder identical on all your computers, without going through
 
 The `linux` files run without a window, for example on a server.
 
+### Save the recovery key
+
+The earlier versions and the trash are stored compressed and encrypted on the main device. If you ever reinstall Windows or move them to another computer, you'll need the recovery key: the panel shows it in **Settings**. The files in your synced folder aren't encrypted; for that, turn on device encryption in Windows.
+
 ### If something goes wrong
 
 Tell us in the **Issues** tab: what you did, what the screen said and which version of Windows you use. In **Settings**, **See the logs** has more detail, but review them before sharing, because they include the names of your files.
