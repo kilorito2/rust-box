@@ -1,10 +1,21 @@
 //! Keeps the server's metadata in SQLite. Every operation blocks: call it from
 //! `spawn_blocking`.
 
+mod devices;
+mod files;
+mod purge;
+#[cfg(test)]
+mod tests;
+
+pub use files::Write;
+
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use rustbox_api::{Changes, Device, Entry, FileList, History, Status};
+use anyhow::Context;
+use data_encoding::BASE32_NOPAD;
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use time::OffsetDateTime;
 
 /// What can go wrong; the HTTP layer tells the variants apart.
@@ -27,110 +38,129 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A write requested by a device. `base` is the version that device believed to be
-/// current (0 = didn't exist).
-#[derive(Clone, Debug, Default)]
-pub struct Write {
-    pub path: String,
-    pub base: i64,
-    pub is_dir: bool,
-    pub sha256: String,
-    pub size: i64,
-    pub mtime: i64,
-    pub client: String,
+impl From<rusqlite::Error> for Error {
+    fn from(err: rusqlite::Error) -> Self {
+        Self::Other(err.into())
+    }
 }
 
-/// The file catalog. It can be used from several threads.
-pub struct Store {}
+/// These take the database from one version to the next. A published one is never
+/// edited: a new one is appended.
+///
+/// `versions` is the full history; `files` points to the current version of each path.
+/// `garbage` lists contents that may no longer be used by anyone.
+const MIGRATIONS: [&str; 2] = [
+    "
+CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS versions (
+	seq INTEGER PRIMARY KEY AUTOINCREMENT,
+	key TEXT NOT NULL, path TEXT NOT NULL,
+	size INTEGER NOT NULL, sha256 TEXT NOT NULL,
+	version INTEGER NOT NULL, deleted INTEGER NOT NULL,
+	client TEXT NOT NULL, modified_at INTEGER NOT NULL,
+	UNIQUE (key, version)
+);
+CREATE TABLE IF NOT EXISTS files (
+	key TEXT PRIMARY KEY,
+	seq INTEGER NOT NULL UNIQUE REFERENCES versions(seq),
+	deleted INTEGER NOT NULL
+) WITHOUT ROWID;",
+    "
+ALTER TABLE versions ADD COLUMN is_dir INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE versions ADD COLUMN mtime INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE versions ADD COLUMN purged INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX versions_sha ON versions(sha256);
+CREATE TABLE garbage (sha256 TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE devices (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	name TEXT NOT NULL, name_key TEXT NOT NULL UNIQUE,
+	token_hash BLOB NOT NULL UNIQUE,
+	created_at INTEGER NOT NULL, last_seen INTEGER NOT NULL
+);
+CREATE TABLE invites (secret_hash BLOB PRIMARY KEY, expires_at INTEGER NOT NULL) WITHOUT ROWID;",
+];
 
-#[allow(unused_variables)]
+/// The file catalog. It can be used from several threads.
+pub struct Store {
+    /// SQLite has a single writer: with one connection there is no SQLITE_BUSY.
+    db: Mutex<Connection>,
+    id: String,
+    now: Box<dyn Fn() -> OffsetDateTime + Send + Sync>,
+}
+
 impl Store {
     /// Opens or creates the database, and upgrades it if it comes from an older version.
     pub fn open(path: &Path) -> Result<Store> {
-        todo!()
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let mut db = Connection::open_with_flags(path, flags)?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        db.pragma_update(None, "foreign_keys", true)?;
+        while !migrate(&mut db)? {}
+        db.execute("INSERT OR IGNORE INTO settings VALUES ('server_id', ?)", [random_text()])?;
+        let id = db.query_row("SELECT value FROM settings WHERE name='server_id'", [], |r| r.get(0))?;
+        Ok(Store { db: Mutex::new(db), id, now: Box::new(OffsetDateTime::now_utc) })
     }
+
     /// Identifies this database; if it changes, clients discard their history.
     pub fn id(&self) -> &str {
-        todo!()
+        &self.id
     }
-    /// The current version, which may be a tombstone.
-    pub fn get(&self, path: &str) -> Result<Entry> {
-        todo!()
+
+    /// A panic half way through a transaction undoes it, so the connection is still good.
+    fn db(&self) -> MutexGuard<'_, Connection> {
+        self.db.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    /// A version from the history that still has its content.
-    pub fn get_version(&self, path: &str, version: i64) -> Result<Entry> {
-        todo!()
+
+    fn tx<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        in_tx(&mut self.db(), f)
     }
-    /// The history of a path, newest first.
-    pub fn versions(&self, path: &str, limit: usize) -> Result<Vec<Entry>> {
-        todo!()
+
+    /// The current time in Unix milliseconds, which is how times are stored.
+    fn now(&self) -> i64 {
+        to_ms((self.now)())
     }
-    /// Predicts whether `put` would accept the write.
-    pub fn check_put(&self, w: &Write) -> Result<()> {
-        todo!()
-    }
-    pub fn put(&self, w: &Write) -> Result<Entry> {
-        todo!()
-    }
-    pub fn delete(&self, path: &str, base: i64, client: &str) -> Result<Entry> {
-        todo!()
-    }
-    pub fn children(&self, folder: &str, limit: usize) -> Result<FileList> {
-        todo!()
-    }
-    pub fn search(&self, text: &str, limit: usize) -> Result<FileList> {
-        todo!()
-    }
-    pub fn trash(&self, limit: usize) -> Result<FileList> {
-        todo!()
-    }
-    pub fn changes(&self, since: i64, limit: usize) -> Result<Changes> {
-        todo!()
-    }
-    pub fn summary(&self, limit: usize) -> Result<Status> {
-        todo!()
-    }
-    /// Changes per day and device since day `from`. `offset` (seconds) shifts the days
-    /// to the asker's local time.
-    pub fn history(&self, from: i64, offset: i64) -> Result<History> {
-        todo!()
-    }
-    /// Forgets replaced versions and deletions older than `cutoff`.
-    pub fn purge_older(&self, cutoff: OffsetDateTime) -> Result<i64> {
-        todo!()
-    }
-    /// Permanently removes one deleted file, or all of them if `path` is "".
-    pub fn empty_trash(&self, path: &str) -> Result<i64> {
-        todo!()
-    }
-    /// Contents that are candidates for removal, following `after`.
-    pub fn garbage(&self, after: &str, limit: usize) -> Result<Vec<String>> {
-        todo!()
-    }
-    pub fn in_use(&self, sha: &str) -> Result<bool> {
-        todo!()
-    }
-    pub fn collected(&self, sha: &str) -> Result<()> {
-        todo!()
-    }
-    pub fn add_invite(&self, secret: &str, ttl: Duration) -> Result<()> {
-        todo!()
-    }
-    /// Trades an invitation for a new device's key.
-    pub fn redeem(&self, secret: &str, name: &str) -> Result<(Device, String)> {
-        todo!()
-    }
-    /// Registers a device without an invitation: only for the server itself.
-    pub fn add_device(&self, name: &str) -> Result<(Device, String)> {
-        todo!()
-    }
-    pub fn authenticate(&self, token: &str) -> Result<Device> {
-        todo!()
-    }
-    pub fn devices(&self) -> Result<Vec<Device>> {
-        todo!()
-    }
-    pub fn remove_device(&self, id: i64) -> Result<()> {
-        todo!()
-    }
+}
+
+/// Commits what `f` does, or undoes all of it if it fails.
+fn in_tx<T>(db: &mut Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let out = f(&tx)?;
+    tx.commit()?;
+    Ok(out)
+}
+
+/// Applies one step and tells whether there was none left. The change and the version
+/// number are committed together.
+fn migrate(db: &mut Connection) -> Result<bool> {
+    in_tx(db, |tx| {
+        let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let step = usize::try_from(version).context("invalid database version")?;
+        if step > MIGRATIONS.len() {
+            return Err(Error::NewerDatabase);
+        }
+        let Some(sql) = MIGRATIONS.get(step) else { return Ok(true) };
+        tx.execute_batch(sql).with_context(|| format!("upgrade the database to version {}", version + 1))?;
+        tx.pragma_update(None, "user_version", version + 1)?;
+        Ok(false)
+    })
+}
+
+/// 26 characters nobody can guess.
+fn random_text() -> String {
+    BASE32_NOPAD.encode(&rand::random::<[u8; 16]>())
+}
+
+fn to_ms(t: OffsetDateTime) -> i64 {
+    i64::try_from(t.unix_timestamp_nanos().div_euclid(1_000_000)).unwrap_or(i64::MAX)
+}
+
+/// A date out of range (only in a damaged database) is no reason to lose the row.
+fn from_ms(ms: i64) -> OffsetDateTime {
+    OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).unwrap_or(OffsetDateTime::UNIX_EPOCH)
+}
+
+fn to_limit(n: usize) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
 }

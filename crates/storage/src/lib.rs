@@ -1,7 +1,10 @@
 //! Keeps file contents, identified by their hash. Every operation blocks.
 
-use std::fs::File;
-use std::path::Path;
+mod disk;
+
+pub use disk::{Disk, Upload};
+
+use std::io;
 
 /// What can go wrong; the caller tells the variants apart.
 #[derive(Debug, thiserror::Error)]
@@ -18,44 +21,34 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// A content-addressed store in a local folder. The key is the SHA-256 in
-/// hexadecimal, so an object never changes or gets overwritten.
-#[derive(Clone)]
-pub struct Disk {}
-
-#[allow(unused_variables)]
-impl Disk {
-    /// Prepares the folder and discards uploads that were left half done.
-    pub fn new(dir: &Path) -> Result<Disk> {
-        todo!()
-    }
-    /// Starts receiving a content.
-    pub fn upload(&self, sha: &str) -> Result<Upload> {
-        todo!()
-    }
-    pub fn open(&self, sha: &str) -> Result<File> {
-        todo!()
-    }
-    /// The size of a content, if it's stored.
-    pub fn has(&self, sha: &str) -> Result<Option<u64>> {
-        todo!()
-    }
-    /// Removes a piece of content; it doesn't fail if missing.
-    pub fn delete(&self, sha: &str) -> Result<()> {
-        todo!()
+/// A full disk is told apart, because the person can fix it. The standard library
+/// already translates each system's codes.
+impl From<io::Error> for Error {
+    fn from(err: io::Error) -> Self {
+        if matches!(err.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) {
+            tracing::warn!(%err, "no space left to store a content");
+            return Self::NoSpace;
+        }
+        Self::Other(err.into())
     }
 }
 
-/// A content being received, in a temporary file. Dropping it leaves no trace.
-pub struct Upload {}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[allow(unused_variables)]
-impl Upload {
-    pub fn write(&mut self, data: &[u8]) -> Result<()> {
-        todo!()
-    }
-    /// Publishes the content, only if its hash is the declared one. Returns its size.
-    pub fn finish(self) -> Result<u64> {
-        todo!()
+    #[test]
+    fn full_disk() {
+        #[cfg(windows)]
+        let (full, other) = ([39, 112, 1295], 5); // HANDLE_DISK_FULL, DISK_FULL, DISK_QUOTA_EXCEEDED; ACCESS_DENIED
+        #[cfg(target_os = "linux")]
+        let (full, other) = ([28, 122], 13); // ENOSPC, EDQUOT; EACCES
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            for code in full {
+                assert!(matches!(io::Error::from_raw_os_error(code).into(), Error::NoSpace), "code {code}");
+            }
+            assert!(matches!(io::Error::from_raw_os_error(other).into(), Error::Other(_)));
+        }
     }
 }
