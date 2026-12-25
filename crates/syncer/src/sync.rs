@@ -20,7 +20,7 @@ use crate::status::Shared;
 /// Files transferred at the same time.
 const TRANSFERS: usize = 4;
 /// With small files, most of the time goes in waiting for the other end and for the disk.
-const SMALL_TRANSFERS: usize = 16;
+const SMALL_TRANSFERS: usize = 48;
 const SMALL: i64 = 256 << 10;
 
 /// What a cycle needs. Work on the folder goes on in its own thread even if the cycle is

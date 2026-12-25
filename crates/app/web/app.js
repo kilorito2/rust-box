@@ -500,7 +500,7 @@ async function trashView() {
           h("td", { class: "end" }, button("Restore", async () => { await restore(f); notice(`Restored ${base(f.path)}.`); await draw(true); }, "plain"),
             manages() && button("Remove", () => confirmBox("Remove forever", `${f.path} is removed with all its versions. It can't be undone.`, "Remove forever", () => wipe({ path: f.path }, "Removed.")), "plain danger")))))))]
       : h("p", { class: "empty" }, "The trash is empty."),
-    h("p", { class: "hint" }, "This device also keeps its own copy of whatever other devices deleted or replaced. ", button("Open that folder", () => open("trash"), "plain")),
+    h("p", { class: "hint" }, "This device also keeps its own copy of whatever other devices deleted. ", button("Open that folder", () => open("trash"), "plain")),
   ];
 }
 

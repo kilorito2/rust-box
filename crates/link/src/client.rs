@@ -82,7 +82,7 @@ impl Client {
         let http = HttpClient::builder(TokioExecutor::new())
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(20)
+            .pool_max_idle_per_host(52)
             .build(Connector(dialer.clone()));
         Client { http, dialer }
     }

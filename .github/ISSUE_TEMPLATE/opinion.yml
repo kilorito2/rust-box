@@ -1,0 +1,31 @@
+name: I tried it, here's my opinion
+description: Good or bad, everything helps. Even "I didn't get past the installer".
+title: "Opinion: "
+body:
+  - type: textarea
+    id: opinion
+    attributes:
+      label: What did you think?
+      description: What you liked, what confused you, what is missing for you to use it every day.
+    validations:
+      required: true
+  - type: dropdown
+    id: far
+    attributes:
+      label: How far did you get?
+      options:
+        - I looked at the page but didn't install it
+        - I couldn't install it
+        - I installed it on one device
+        - Two or more devices are syncing
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Windows version, and Rust Box version (optional)
+  - type: textarea
+    id: network
+    attributes:
+      label: How are your devices connected? (optional)
+      description: For example, same Wi-Fi, cable, Tailscale, or a rented server. Please don't write addresses, link codes or recovery keys, since this is public.

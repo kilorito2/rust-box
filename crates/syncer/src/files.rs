@@ -332,7 +332,8 @@ impl Folder {
         result
     }
 
-    /// Removes the oldest replaced versions, if they take too much.
+    /// Removes the oldest replaced versions, if they take too much. The last one stays, no
+    /// matter how large it is.
     pub fn trim_replaced(&self) -> io::Result<()> {
         self.trim_replaced_to(REPLACED_MAX, REPLACED_COUNT)
     }
@@ -346,7 +347,7 @@ impl Folder {
             if total <= max && i < count {
                 total += self.size_of(&path).unwrap_or(0);
             }
-            if total > max || i >= count {
+            if i > 0 && (total > max || i >= count) {
                 result = self.root.remove_all(path).and(result);
             }
         }
@@ -526,7 +527,7 @@ mod tests {
         f.trim_replaced_to(1000, 2).unwrap();
         assert_eq!(left(), [true, false, true, false]);
         f.trim_replaced_to(50, 9).unwrap();
-        assert_eq!(left(), [false; 4]);
+        assert_eq!(left(), [true, false, false, false]);
     }
 
     #[test]

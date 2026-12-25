@@ -559,8 +559,9 @@ fn an_interrupted_upload_in_parts() {
         stream.write_all(&body[..body.len() - 10]).await.unwrap();
         sleep(Duration::from_millis(100)).await;
     });
+    // Not that it's over: with a busy computer, it may not have begun yet.
+    eventually(&t.rt, "what arrived is kept", || t.s.disk.missing(&names).unwrap() == [1]);
     eventually(&t.rt, "the upload is over", || lock(&t.s.busy).is_empty());
-    assert_eq!(t.s.disk.missing(&names).unwrap(), [1]);
     t.get(route::CONTENT, &[("path", "a")]).expect(404, "");
 }
 

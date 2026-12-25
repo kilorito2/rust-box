@@ -12,10 +12,11 @@ The `linux` files run without a window, for example on a server.
 
 ### New in this version
 
-- **Only what changed is sent.** Changing a bit of a large file no longer copies all of it again.
-- **The files can live on a rented server that can't read them.** They are encrypted end to end, names included. The [README](https://github.com/kilorito2/rust-box#on-a-server-you-dont-trust) explains how to set it up and what the server still sees.
+- **Copying many small files is several times faster**, and the first ones start to be sent within seconds instead of after reading the whole folder.
+- **Changes show up sooner in folders with many files**, and the program uses less of the processor while nothing happens.
+- **Changing large files no longer fills the disk.** Each device used to put every replaced version in its own trash; now it keeps up to 1 GB of them. The earlier versions in the main copy, and what you delete, are kept as always.
 
-It works together with devices that have an earlier version, which keep sending whole files.
+It works together with devices that have an earlier version. To update, open the new `.exe`.
 
 ### Save the recovery key
 

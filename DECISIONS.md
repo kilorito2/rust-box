@@ -123,3 +123,15 @@ All dated 2026-12-24 or 2026-12-25. Status: accepted, except those marked *super
 **55. On an encrypted server, every device can link, unlink and empty the trash.** On one's own computer, only that computer does it. Here there is no such computer, and asking people to open a console on the server would push them to leave it for later.
 
 **56. What a malicious server can still do is said out loud.** It can lose the files, hide the latest changes or see sizes, amounts and times. Detecting an old copy that is served as new would take the devices talking to each other, without the server. The README says it, instead of promising more than there is.
+
+**57. Small files share a file in the main copy.** Creating a file and waiting for the disk takes longer than writing a few kilobytes, and with thousands of small files that was nearly all the time. Contents of up to 1 MB are added one after another to a shared file of up to 16 MB. The other side is that emptying the trash doesn't always free the space right away: it happens during the cleanup, once enough of a shared file is unused. Version 0.11 can read all this.
+
+**58. Those who wait for the disk at the same time wait together.** Nothing is confirmed before it's really on the disk, as always, but one flush is enough for everything that was written before it began. SQLite can't do that by itself, so the program flushes its log.
+
+**59. Most walks trust what each folder says about its files.** Asking every file its size and date took almost all the time with 100,000 of them. Windows may be late to update that list while a program keeps a file open, so every five minutes, or less often if it takes long, each file is asked. A change to a file that stays open can take that long to be noticed; when it's closed, it's noticed at once.
+
+**60. New files are read several at a time, and sending starts within seconds.** Before, a folder with many files was read entirely before the first one was sent. Large files are still read one at a time, so the disk doesn't jump between them.
+
+**61. An old file is read once while the new one is written.** The server says which chunks the previous version had, so it's known what to ask for without reading the file first. That same reading proves that the file was what the server says, and it isn't read again to find out whether somebody edited it at the last moment: it's enough that its dates didn't change and that nobody has it open for writing. If anything doesn't match, everything is read again, as before.
+
+**62. Replaced versions aren't kept without a limit.** They went to the same local trash as deleted files, and changing a 10 GB file ten times left 100 GB there. Now they have a folder of their own, where the oldest go once they add up to 1 GB, and one larger than 128 MB isn't kept if the server has just shown that it still has it. What is deleted keeps going to the trash, whatever its size.

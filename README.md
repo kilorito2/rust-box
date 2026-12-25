@@ -79,6 +79,7 @@ Light, dark or glass, or let it follow Windows.
 |---|---|
 | two people change the same thing at once | keeps both versions. One is called `name (conflict <device> <date>).ext` |
 | one deletes and another changes | keeps the change |
+| another device changes a file | keeps the version this one had in `.rustbox/replaced`, up to 1 GB in total, apart from the earlier versions in the main copy |
 | you delete something | moves it to the trash, and you can restore it from the panel. You can also go back to an earlier version |
 | the main device is off | lets you keep working, and everything catches up when it comes back |
 | the power goes out halfway through a copy | never leaves a file half written, and resumes when you turn the computer on |
@@ -188,7 +189,7 @@ It's written in Rust, with plain HTML, CSS and JavaScript for the panel. You nee
 | `cargo run -p rustbox-stress` | thousands of files, random changes and sudden kills (first run `cargo build --release -p rust-box`). With `-server`, against an encrypted server |
 | `./scripts/build.ps1` | builds `dist/` for this system, as in a release |
 
-To release, set the version in `Cargo.toml` and push a tag like `v0.11.0`: GitHub Actions tests, builds and leaves a draft with the text from `.github/NOTES.md`. `0.x` versions are marked as pre-releases.
+To release, set the version in `Cargo.toml` and push a tag like `v0.12.0`: GitHub Actions tests, builds and leaves a draft with the text from `.github/NOTES.md`. `0.x` versions are marked as pre-releases.
 
 <details>
 <summary><b>How the code is organized</b></summary>
@@ -200,6 +201,7 @@ crates/app         configuration, life cycle and panel (web/ is the interface)
 crates/syncer      syncing one folder; decide.rs holds the rules
 crates/host        complete server: identity, port and cleanup
 crates/server      HTTP API      crates/meta  database      crates/storage  content
+crates/flush       waiting for the disk once for many changes
 crates/vault       keys, encryption and cutting into chunks
 crates/link        encrypted connection and linking     crates/api  contract between both ends
 crates/desktop     Windows: tray, installer and its window, dialogs     crates/logo  the logo
