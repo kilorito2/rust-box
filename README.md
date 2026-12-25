@@ -32,7 +32,7 @@ The program isn't digitally signed yet, and a new unsigned program has no reputa
 
 - **Edge** may say the file isn't commonly downloaded. Open the three dots next to the download, choose *Keep*, then *Show more* and *Keep anyway*.
 - **Windows** may show "Windows protected your PC". Choose *More info* and *Run anyway*.
-- **An antivirus could flag it**, as happens with many new unsigned programs. On December 25, 2026, none of the 61 VirusTotal engines that finished checking a build of version 0.9.0 did, Microsoft's among them; another 8 didn't answer in time.
+- **An antivirus could flag it**, as happens with many new unsigned programs. On December 25, 2026, none of the 70 VirusTotal engines that checked a build of version 0.10.0 did.
 
 Don't take our word for it. Compare the file's hash with `SHA256SUMS.txt` on the release page: `Get-FileHash RustBox.exe`. You can also [build it yourself](#development).
 
