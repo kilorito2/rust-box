@@ -11,13 +11,25 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.105"
+ctrlc = { version = "3.5.4", features = ["termination"] }
 rustbox-app = { path = "../app" }
 rustbox-desktop = { path = "../desktop" }
 rustbox-flags = { path = "../flags" }
 rustbox-lock = { path = "../lock" }
-rustbox-syncer = { path = "../syncer" }
 tracing = "0.1.45"
-tracing-subscriber = "0.3"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+
+[target.'cfg(windows)'.dependencies]
+rustbox-syncer = { path = "../syncer" }
+windows = { version = "0.101.0", features = ["Win32_System_Console"] }
+windows-registry = "0.101.0"
+
+[target.'cfg(windows)'.dev-dependencies]
+rustbox-testutil = { path = "../testutil" }
+
+[build-dependencies]
+rustbox-logo = { path = "../logo" }
+winresource = { version = "0.1.34", default-features = false }
 
 [lints]
 workspace = true
