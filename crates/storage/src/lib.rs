@@ -39,6 +39,15 @@ impl From<io::Error> for Error {
     }
 }
 
+impl From<rusqlite::Error> for Error {
+    fn from(err: rusqlite::Error) -> Self {
+        if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+            return Self::NoSpace;
+        }
+        Self::Other(err.into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -56,14 +65,5 @@ mod tests {
             }
             assert!(matches!(io::Error::from_raw_os_error(other).into(), Error::Other(_)));
         }
-    }
-}
-
-impl From<rusqlite::Error> for Error {
-    fn from(err: rusqlite::Error) -> Self {
-        if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
-            return Self::NoSpace;
-        }
-        Self::Other(err.into())
     }
 }

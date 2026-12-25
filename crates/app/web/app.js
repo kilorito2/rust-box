@@ -254,7 +254,7 @@ function homeView() {
       h("ul", { class: "plain-list" }, sync.problems.slice(0, 20).map((p) => h("li", {}, h("strong", {}, p.path), ": " + p.reason))),
       h("p", { class: "soft small" }, "It will be retried automatically.")),
     host && host.needsKey && lockedStore(),
-    host && host.storedBytes > 0 && !host.isKeySaved && h("section", { class: "tip" },
+    host && host.storedBytes > 0 && !host.isKeySaved && h("section", { class: "callout" },
       h("h2", {}, "Save your recovery key"),
       h("p", {}, "The main copy is encrypted. Keep its key somewhere safe, in case you ever have to reinstall Windows."),
       h("div", { class: "actions" }, button("See the key", showKey))),

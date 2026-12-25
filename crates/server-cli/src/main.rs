@@ -20,10 +20,13 @@ struct Options {
     public: String,
     keep: u32,
     codes: usize,
+    show_key: bool,
+    recover: bool,
 }
 
 fn main() -> ExitCode {
-    let mut o = Options { addr: format!("127.0.0.1:{DEFAULT_PORT}"), data: "data".into(), public: String::new(), keep: 0, codes: 0 };
+    let mut o =
+        Options { addr: format!("127.0.0.1:{DEFAULT_PORT}"), data: "data".into(), public: String::new(), keep: 0, codes: 0, show_key: false, recover: false };
     let (mut keep, mut codes) = ("0".to_owned(), "0".to_owned());
     Flags::new()
         .text("addr", &mut o.addr, "address to listen on")
@@ -31,6 +34,8 @@ fn main() -> ExitCode {
         .text("keep", &mut keep, "days to keep deleted files and earlier versions (0 = forever)")
         .text("codes", &mut codes, "how many link codes to show at startup")
         .text("public", &mut o.public, "public address (name:port) to add to the codes")
+        .switch("key", &mut o.show_key, "show the recovery key of the stored history and finish")
+        .switch("recover", &mut o.recover, "read a recovery key from the standard input, use it to open the history, and finish")
         .parse();
     (o.keep, o.codes) = (number("keep", &keep), number("codes", &codes));
     tracing_subscriber::fmt().with_writer(io::stderr).with_ansi(io::stderr().is_terminal()).init();
@@ -53,7 +58,22 @@ fn number<T: FromStr>(name: &str, text: &str) -> T {
 #[tokio::main]
 async fn run(o: &Options) -> anyhow::Result<()> {
     let stop = interrupted()?;
-    let host = Host::open(Path::new(&o.data)).await?;
+    let data = Path::new(&o.data);
+    if o.recover {
+        // Not as a parameter: those can be seen by the other users of the computer.
+        eprintln!("Paste the recovery key and press Enter:");
+        let mut key = String::new();
+        io::stdin().read_line(&mut key)?;
+        Host::recover(data, key.parse()?).await?;
+        eprintln!("The history can be opened again.");
+        return Ok(());
+    }
+    let host = Host::open(data).await?;
+    if o.show_key {
+        println!("{}", host.recovery_key());
+        host.close().await;
+        return Ok(());
+    }
     let result = tokio::select! {
         result = serve(&host, o) => result,
         () = stop => Ok(()),

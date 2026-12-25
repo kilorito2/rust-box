@@ -22,7 +22,7 @@ All dated 2026-12-24 or 2026-12-25. Status: accepted, except those marked *super
 
 ## Storage
 
-**9. Content stored by hash.** An object is never overwritten, and duplicates take up space only once. The `Blobs` interface is small so it can move to S3. `Delete` was added with 23 and is used in a single place.
+*(Superseded in part by 46.)* **9. Content stored by hash.** An object is never overwritten, and duplicates take up space only once. The `Blobs` interface is small so it can move to S3. `Delete` was added with 23 and is used in a single place.
 
 **10. The server's trash is the history.** Deleting adds a version marked as deleted. Purging is optional (23).
 
@@ -101,3 +101,13 @@ All dated 2026-12-24 or 2026-12-25. Status: accepted, except those marked *super
 **44. The C runtime goes inside the `.exe`.** Without that, a fresh Windows could ask for a Visual C++ package. The Linux programs use musl for the same reason.
 
 **45. The other computer has 25 seconds to give signs of life.** If it loses power in the middle of a transfer, nobody says the connection is over. The system itself answers the check, so a busy or slow computer isn't cut off.
+
+**46. The main copy is cut into encrypted chunks.** It replaces one plain file per content (9). Each content is cut where its own data says (FastCDC, 1 MB on average), so a change in the middle only alters the chunks it touches. Each chunk is compressed if that helps, encrypted with AES-256-GCM and stored once, and those of one upload go together in a single file, to flush the disk only once. In a test, three one-byte changes to a 150 MB file went from taking up 450 MB to 4 MB. The names of the chunks come from the key, so they don't reveal which known files are there. What older versions stored is converted during the cleanup.
+
+**47. The key belongs to Windows, and there is a recovery key.** Windows encrypts it for the account (DPAPI), so nobody has to type a password when the computer turns on. The other side is that reinstalling Windows loses it: that's why the panel insists on saving the recovery key, and asks for it if the store can't be opened. The program never creates a new key over an existing store. On Linux the key is in a file only its owner can read.
+
+**48. What is encrypted and what isn't.** The main copy is; the synced folder and the file names in the database aren't. The folder has to be readable by any program, and encrypting the whole disk is Windows's job. Saying that it's all encrypted would be a lie.
+
+**49. The current version is also kept in the main copy.** Leaving it only in the folder would save its space, but by the time a change is noticed the previous version is already gone from the folder, and with it the promise that anything can be restored.
+
+**50. A rented server that can't read anything is left for later.** It needs keys that only the devices have, encrypted names and another way of linking. Doing it halfway would be worse than not offering it.

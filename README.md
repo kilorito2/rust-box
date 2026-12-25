@@ -47,6 +47,12 @@ Don't take our word for it. Compare the file's hash with `SHA256SUMS.txt` on the
 
 Deleted files and earlier versions are kept forever, unless you choose a time limit in Settings. That's also where you change the appearance: automatic, light, dark or glass.
 
+## The main copy and its recovery key
+
+The main copy, with the earlier versions and the trash, is stored compressed and encrypted (AES-256-GCM). What repeats is stored once: changing a piece of a large file adds only that piece, not the whole file again. File names, sizes and dates aren't encrypted.
+
+Windows protects the key, so only your account on that computer can open it. **If Windows is reinstalled or you move the main copy to another computer, you need the recovery key.** You'll find it in **Settings**: print it or keep it in a password manager. Without it, nobody can open the earlier versions or the trash. The files in your folders don't depend on it.
+
 **This is not a backup.** If the disk of the main device breaks, the others keep their files, but the trash and the earlier versions are lost.
 
 ## Away from home
@@ -61,7 +67,8 @@ The simplest and safest way is a VPN such as [Tailscale](https://tailscale.com) 
 - A change is noticed by the file's size and date. If a program replaces a file with another of exactly the same size and date, it goes unnoticed.
 - Links, permissions and temporary files (`*.tmp`, `*.part`, `~$*` and similar) aren't synced.
 - Every linked device sees every file: it's for one person or a family, not for giving out different permissions.
-- The main copy isn't encrypted on the disk. If you worry about theft, use BitLocker.
+- The synced folder isn't encrypted, because your programs have to open it. If you worry about theft, turn on device encryption or BitLocker in Windows.
+- The main device keeps your files twice: in the folder and in the main copy. The main copy is compressed and never repeats data, so documents take up much less there, but photos and videos don't shrink.
 - Don't put the folder inside OneDrive, Dropbox or a similar program.
 
 ## If something isn't working
@@ -116,6 +123,8 @@ Without a window, for example on a Linux server:
 ./rust-box-server-linux-amd64 -addr 0.0.0.0:47600 -data /srv/rustbox -codes 1   # shows a code
 ./rust-box-client-linux-amd64 -dir ~/RustBox -code RUST1…                        # the code, only the first time
 ```
+
+On Linux the key of the main copy is in `store.key`, next to the data, and only its owner can read it: it protects a copy of the data that doesn't include that file, not the whole disk. `-key` shows the recovery key and `-recover` uses it.
 
 ### Server API
 
