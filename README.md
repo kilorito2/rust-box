@@ -28,14 +28,14 @@ Save a file on one computer and it shows up on the others. No account, no subscr
 
 ## What it does
 
-| | |
-|---|---|
-| ⚡ **Sends only what changed** | Changing one byte of a 60 MB file moved 3.5 MB between two devices, up and down, instead of 120 MB. |
-| 🔒 **Encrypts end to end** | On a rented server, contents, names and dates are stored without the server being able to read them. |
-| 🤝 **Never picks a winner for you** | If two people change the same file at once, both versions stay. |
-| 🕓 **Remembers** | Deleted files and earlier versions can be restored from the panel. |
-| 🔌 **Survives power cuts** | A file is never left half written. It was tested with sudden kills in the middle of hundreds of random changes. |
-| 🪶 **Takes up little** | One `.exe` of about 12 MB. The main copy is compressed and stores what repeats only once. |
+<table>
+<tr><td nowrap>⚡&nbsp; <b>Sends only what changed</b></td><td>Changing one byte of a 60 MB file moved 3.5 MB between two devices, up and down, instead of 120 MB.</td></tr>
+<tr><td nowrap>🔒&nbsp; <b>Encrypts end to end</b></td><td>On a rented server, contents, names and dates are stored without the server being able to read them.</td></tr>
+<tr><td nowrap>🤝&nbsp; <b>Never picks a winner for you</b></td><td>If two people change the same file at once, both versions stay.</td></tr>
+<tr><td nowrap>🕓&nbsp; <b>Remembers</b></td><td>Deleted files and earlier versions can be restored from the panel.</td></tr>
+<tr><td nowrap>🔋&nbsp; <b>Survives power cuts</b></td><td>A file is never left half written. It was tested with sudden kills in the middle of hundreds of random changes.</td></tr>
+<tr><td nowrap>🪶&nbsp; <b>Takes up little</b></td><td>One <code>.exe</code> of about 12 MB. The main copy is compressed and stores what repeats only once.</td></tr>
+</table>
 
 ## Install
 
@@ -92,15 +92,15 @@ Every device has the whole folder. One place also stores the **main copy**, with
 
 ```mermaid
 flowchart LR
-    subgraph own["On one of your computers"]
-        direction LR
-        A["Home PC<br>+ main copy"] <--> B["Laptop"]
-        A <--> C["Office PC"]
-    end
     subgraph rented["On a rented server"]
         direction LR
         D["Home PC 🔑"] <--> S["Server<br>can't read anything"]
         E["Laptop 🔑"] <--> S
+    end
+    subgraph own["On one of your computers"]
+        direction LR
+        A["Home PC<br>+ main copy"] <--> B["Laptop"]
+        A <--> C["Office PC"]
     end
 ```
 
