@@ -16,11 +16,9 @@ import (
 	"rust-box/internal/syncer"
 )
 
-const title = "Rust Box"
-
 func tell(err error) {
 	fmt.Fprintln(os.Stderr, err)
-	desktop.Tell(title, strings.ToUpper(err.Error()[:1])+err.Error()[1:]+".", true)
+	desktop.Tell(version, "Rust Box couldn't open", err)
 }
 
 func features(custom bool) app.Desktop {
@@ -62,31 +60,43 @@ func install(f flags) (done bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	switch {
-	case same:
+	if same {
 		return true, launch(in)
-	case installed:
-		if !desktop.Confirm(title, "Update Rust Box to version "+version+"?\n\nYour settings and your files stay as they are.") {
-			return true, nil
-		}
-	default:
-		switch desktop.Ask(title, "Install Rust Box on this device?\n\nIt goes in the Start menu and opens on its own when the computer starts. You can change that or uninstall it at any time.\n\nChoose \"No\" to use it without installing.") {
-		case desktop.No:
-			return false, nil
-		case desktop.Cancel:
-			return true, nil
-		}
 	}
-	if err := closeRunning(f.home); err != nil {
-		return true, err
+	s := desktop.Setup{
+		Version: version,
+		Ask: desktop.Page{Title: "Install Rust Box", Text: "One folder, identical on all your computers. It goes in the Start menu, and you can uninstall it whenever you want.",
+			Option: "Open it when the computer starts", Main: "Install", Other: "Use without installing"},
+		Busy: desktop.Page{Title: "Installing", Text: "This takes a few seconds."},
+		Work: func(autostart bool, progress func(float64)) error {
+			if err := closeRunning(f.home); err != nil {
+				return err
+			}
+			in.Progress = func(p float64) { progress(p * .9) } // the rest is registering it
+			return in.Install(self, autostart)
+		},
+		Done:   desktop.Page{Title: "Rust Box is ready", Text: "Next, choose the folder you want on all your computers.", Main: "Open Rust Box"},
+		Failed: "It couldn't be installed",
 	}
-	if err := in.Install(self); err != nil {
-		return true, fmt.Errorf("couldn't install: %w", err)
+	if installed {
+		s.Ask = desktop.Page{Title: "Update Rust Box", Text: "Version " + version + " replaces the one you have. Your settings and your files stay as they are.", Main: "Update", Other: "Not now"}
+		s.Busy.Title = "Updating"
+		s.Done.Title, s.Done.Text = "Rust Box is up to date", "It carries on syncing where it left off."
+		s.Failed = "It couldn't be updated"
 	}
-	return true, launch(in)
+	answer, finished := s.Run()
+	switch {
+	case finished && answer == desktop.Yes:
+		return true, launch(in)
+	case finished && installed: // it was closed to update it: syncing goes on
+		return true, launch(in, "-background")
+	}
+	return installed || finished || answer != desktop.No, nil
 }
 
-func launch(in desktop.Installer) error { return exec.Command(in.Exe()).Start() }
+func launch(in desktop.Installer, args ...string) error {
+	return exec.Command(in.Exe(), args...).Start()
+}
 
 // closeRunning closes the open program and waits for it to release its data.
 func closeRunning(home string) error {
@@ -110,16 +120,21 @@ func closeRunning(home string) error {
 }
 
 func uninstall(in desktop.Installer, self, home string) error {
-	if !desktop.Confirm(title, "Uninstall Rust Box?\n\nYour synced files and your settings stay on this device.") {
-		return nil
-	}
-	if err := closeRunning(home); err != nil {
-		return err
-	}
-	if err := in.Uninstall(self); err != nil {
-		return fmt.Errorf("couldn't uninstall completely: %w", err)
-	}
-	desktop.Tell(title, "Rust Box was uninstalled. The program's data is still in:\n"+home, false)
+	desktop.Setup{
+		Version: version,
+		Ask:     desktop.Page{Title: "Uninstall Rust Box", Text: "This computer stops syncing. Your files stay in their folder, and your settings too in case you come back.", Main: "Uninstall", Other: "Cancel"},
+		Busy:    desktop.Page{Title: "Uninstalling", Text: "This takes a few seconds."},
+		Work: func(_ bool, progress func(float64)) error {
+			if err := closeRunning(home); err != nil {
+				return err
+			}
+			progress(.5)
+			return in.Uninstall(self)
+		},
+		Done:    desktop.Page{Title: "Rust Box was uninstalled", Text: "The program's settings are still here, in case you want to delete them:\n" + home, Main: "Close"},
+		Failed:  "It couldn't be uninstalled completely",
+		Leaving: true,
+	}.Run()
 	return nil
 }
 

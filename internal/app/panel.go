@@ -127,7 +127,9 @@ func listenPanel(fixed, last string) (net.Listener, error) {
 }
 
 func (p *panel) close() {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	// Browsers leave connections open without using them: there is no point in waiting
+	// long, and an update is waiting for this.
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
 	if p.http.Shutdown(ctx) != nil {
 		_ = p.http.Close()

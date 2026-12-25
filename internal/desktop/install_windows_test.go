@@ -54,7 +54,7 @@ func TestInstallUpdateUninstall(t *testing.T) {
 	write("one")
 	check(false, false)
 	autostart(false)
-	if err := in.Install(exe); err != nil {
+	if err := in.Install(exe, true); err != nil {
 		t.Fatal(err)
 	}
 	check(true, true)
@@ -77,7 +77,7 @@ func TestInstallUpdateUninstall(t *testing.T) {
 	}
 	write("two")
 	check(true, false)
-	if err := in.Install(exe); err != nil {
+	if err := in.Install(exe, true); err != nil {
 		t.Fatal(err)
 	}
 	check(true, true)
@@ -126,7 +126,7 @@ func TestUninstallWhileOpen(t *testing.T) {
 	if err := os.WriteFile(exe, []byte("x"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := in.Install(exe); err != nil {
+	if err := in.Install(exe, true); err != nil {
 		t.Fatal(err)
 	}
 	self, err := os.Executable()
@@ -159,12 +159,12 @@ func TestUninstallWhileOpen(t *testing.T) {
 		}
 	}
 	left(1)
-	if err := in.Install(exe); err != nil { // with the previous one still open
+	if err := in.Install(exe, true); err != nil { // with the previous one still open
 		t.Fatal(err)
 	}
 	left(1)
 	_ = cmd.Wait()
-	if err := in.Install(exe); err != nil {
+	if err := in.Install(exe, true); err != nil {
 		t.Fatal(err)
 	}
 	left(0)

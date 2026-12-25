@@ -91,3 +91,5 @@ All dated 2026-12-24 or 2026-12-25. Status: accepted, except those marked *super
 **39. Uninstalling moves the running program to the temporary folder.** Windows can't delete a program while it runs. It used to leave a hidden command waiting to delete it, which is exactly what malware does and what antivirus engines look for. What's left behind is deleted by the next installation.
 
 **40. Windows builds keep their debug symbols.** They add a few megabytes, and in exchange the program is less opaque to antivirus engines and crash reports are readable.
+
+**41. The setup window is drawn by the program.** It uses Windows' own controls underneath, so the keyboard and screen readers work, and only paints them. The alternatives were an installer tool, which is one more dependency, or opening the installer in the browser, which looks odd before anything is installed. With high contrast turned on it falls back to Windows' message boxes.

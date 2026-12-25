@@ -72,7 +72,7 @@ func run(f flags) error {
 		out = io.MultiWriter(logFile, os.Stderr)
 	}
 	log := slog.New(slog.NewTextHandler(out, nil))
-	log.Info("arranca", "version", version)
+	log.Info("starting", "version", version)
 
 	a, err := app.New(app.Options{Home: f.home, Panel: f.panel, LANHost: f.lan, Version: version, Log: log, Desktop: features(custom)})
 	if errors.Is(err, lock.ErrHeld) {

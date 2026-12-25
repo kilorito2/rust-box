@@ -34,29 +34,9 @@ func FreeSpace(dir string) (int64, error) {
 	return int64(free), err
 }
 
-// Ask asks a yes, no or cancel question.
-func Ask(title, text string) Answer {
-	switch box(title, text, windows.MB_YESNOCANCEL|windows.MB_ICONQUESTION) {
-	case 6: // IDYES
-		return Yes
-	case 7: // IDNO
-		return No
-	}
-	return Cancel
-}
-
-// Confirm asks a yes or no question.
-func Confirm(title, text string) bool {
-	return box(title, text, windows.MB_YESNO|windows.MB_ICONQUESTION) == 6
-}
-
-// Tell shows a message; bad marks it as an error.
-func Tell(title, text string, bad bool) {
-	icon := uint32(windows.MB_ICONINFORMATION)
-	if bad {
-		icon = windows.MB_ICONERROR
-	}
-	box(title, text, windows.MB_OK|icon)
+// Tell reports a problem in the program's own window.
+func Tell(version, title string, err error) {
+	Setup{Version: version, Ask: Page{Title: title, Text: sentence(err), Main: "Close"}, Bad: true}.Run()
 }
 
 func box(title, text string, style uint32) int32 {

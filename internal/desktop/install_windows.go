@@ -30,6 +30,7 @@ type Installer struct {
 	Root     registry.Key // registry.CURRENT_USER, except in tests
 	Temp     string       // temporary folder, where the program ends up when it uninstalls itself
 	Version  string
+	Progress func(float64) // how much of the program was copied, from 0 to 1; may be nil
 }
 
 // NewInstaller uses the user's normal folders.
@@ -68,9 +69,9 @@ func fileHash(p string) (sum [sha256.Size]byte, err error) {
 }
 
 // Install installs exe, or updates the one there is. The installed program has to
-// be closed. The first time it turns on the automatic start; when updating it
-// respects what the person chose.
-func (i Installer) Install(exe string) error {
+// be closed. autostart only counts the first time: when updating, it respects what
+// the person chose.
+func (i Installer) Install(exe string, autostart bool) error {
 	installed, _, err := i.Compare(exe)
 	if err != nil {
 		return err
@@ -85,7 +86,7 @@ func (i Installer) Install(exe string) error {
 	if err := writeShortcut(i.Shortcut, i.Exe(), "Your files, the same on all your devices"); err != nil {
 		return err
 	}
-	if !installed {
+	if !installed && autostart {
 		if err := i.Startup().Set(true); err != nil {
 			return fmt.Errorf("turn on the automatic start: %w", err)
 		}
@@ -105,7 +106,7 @@ func (i Installer) replace(exe string) error {
 	if err != nil {
 		return err
 	}
-	_, err = io.Copy(dst, src)
+	_, err = io.Copy(io.MultiWriter(dst, i.meter(src)), src)
 	if err = errors.Join(err, dst.Sync(), dst.Close()); err != nil {
 		_ = os.Remove(next)
 		return err
@@ -120,6 +121,26 @@ func (i Installer) replace(exe string) error {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// meter reports how much of src was written to it.
+func (i Installer) meter(src *os.File) io.Writer {
+	st, err := src.Stat()
+	if i.Progress == nil || err != nil || st.Size() == 0 {
+		return io.Discard
+	}
+	return &meter{total: st.Size(), report: i.Progress}
+}
+
+type meter struct {
+	done, total int64
+	report      func(float64)
+}
+
+func (m *meter) Write(b []byte) (int, error) {
+	m.done += int64(len(b))
+	m.report(float64(m.done) / float64(m.total))
+	return len(b), nil
 }
 
 // register adds the program to "Installed apps".

@@ -14,11 +14,13 @@ One folder, identical on all your computers, without your files going through an
 
 It needs Windows 10 or 11.
 
-1. Download `RustBox.exe` from the [Releases](https://github.com/kilorito2/rust-box/releases) page and open it. If your device has an ARM processor, get `RustBox-arm64.exe`.
+1. Download `RustBox.exe` from the [Releases](https://github.com/kilorito2/rust-box/releases) page, open it and choose **Install**. If your device has an ARM processor, get `RustBox-arm64.exe`.
 2. If your browser or Windows warns you, see [About the warnings](#about-the-warnings).
 3. The panel opens in your browser. Choose **On this device** on the computer that stays on the longest.
 4. On that computer go to **Devices**, **Link another device**, and copy the code. If Windows asks about network access, choose *Allow*.
 5. Install it on the other computer, choose **On another device I already have** and paste the code.
+
+![The setup window](docs/install.png)
 
 From then on, everything happens in the folder: what you save on one device shows up on the others. The icon next to the clock tells you how it's going.
 
@@ -84,7 +86,7 @@ Releases are **not signed yet**. The plan is to apply for free code signing for 
 
 ## Development
 
-You need [Go](https://go.dev/dl/) 1.27 and PowerShell 7.
+Despite the name, it's written in Go, with plain HTML, CSS and JavaScript for the panel. You need [Go](https://go.dev/dl/) 1.27 and PowerShell 7.
 
 | | |
 |---|---|
@@ -104,7 +106,7 @@ internal/syncer   syncing one folder; decide.go holds the rules
 internal/host     complete server: identity, port and cleanup
 internal/server   HTTP API      internal/meta  database      internal/storage  content
 internal/link     encrypted connection and linking     internal/api  contract between both ends
-internal/desktop  Windows: tray, installer, dialogs
+internal/desktop  Windows: tray, installer and its window, dialogs     internal/logo  the logo
 ```
 
 Without a window, for example on a Linux server:
