@@ -1,12 +1,13 @@
 //! Puts the real program to the test: many files, random changes on both devices and
-//! sudden kills. It only works inside `./sandbox`.
+//! sudden kills. It only works inside `./sandbox`. With `-server`, the files are on a
+//! server of their own, encrypted end to end, which is also killed.
 //!
 //! ```text
 //! cargo run -p rustbox-stress -- -exe target/release/RustBox.exe -files 20000 -seconds 40
 //! ```
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio, exit};
@@ -88,6 +89,41 @@ impl Drop for Machine {
     }
 }
 
+/// A server without an interface.
+struct Server {
+    exe: PathBuf,
+    data: PathBuf,
+    port: u16,
+    process: Option<Child>,
+}
+
+impl Server {
+    /// Returns the link codes it was asked for.
+    fn start(&mut self, codes: usize) -> Result<Vec<String>> {
+        let mut command = Command::new(&self.exe);
+        command.arg("-addr").arg(format!("127.0.0.1:{}", self.port)).arg("-data").arg(&self.data).args(["-codes", &codes.to_string()]);
+        let mut process = command.stdout(Stdio::piped()).stderr(Stdio::null()).spawn().context("open the server")?;
+        let lines = BufReader::new(process.stdout.take().context("read the codes")?).lines();
+        self.process = Some(process);
+        let list = lines.take(codes).collect::<Result<Vec<_>, _>>()?;
+        ensure!(list.len() == codes, "the server didn't start");
+        Ok(list)
+    }
+
+    fn kill(&mut self) {
+        if let Some(mut p) = self.process.take() {
+            let _ = p.kill();
+            let _ = p.wait();
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 fn join_chunks(mut data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
@@ -162,10 +198,11 @@ fn write(path: &Path, text: &str) {
 
 fn main() {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-    let mut exe = "target/release/RustBox.exe".to_owned();
+    let (mut exe, mut server) = ("target/release/RustBox.exe".to_owned(), String::new());
     let (mut files, mut seconds, mut port, mut seed, mut keep) = ("20000".to_owned(), "40".to_owned(), "8290".to_owned(), (now as u64).to_string(), false);
     Flags::new()
         .text("exe", &mut exe, "program to test")
+        .text("server", &mut server, "server without an interface, to keep the files there encrypted end to end")
         .text("files", &mut files, "initial files")
         .text("seconds", &mut seconds, "how long the random changes with kills last")
         .text("port", &mut port, "first panel port")
@@ -175,7 +212,8 @@ fn main() {
     let result = (|| {
         let sandbox = std::path::absolute(format!("sandbox/stress/{now}-{port}"))?;
         println!("folder: {} seed: {seed}", sandbox.display());
-        run(&std::path::absolute(exe)?, &sandbox, files.parse()?, Duration::from_secs(seconds.parse()?), port.parse()?, seed.parse()?)?;
+        let server = if server.is_empty() { None } else { Some(std::path::absolute(server)?) };
+        run(&std::path::absolute(exe)?, server, &sandbox, files.parse()?, Duration::from_secs(seconds.parse()?), port.parse()?, seed.parse()?)?;
         if !keep {
             fs::remove_dir_all(&sandbox)?; // if it failed, it stays for inspection
         }
@@ -188,7 +226,7 @@ fn main() {
     println!("All good.");
 }
 
-fn run(exe: &Path, sandbox: &Path, count: usize, length: Duration, port: u16, seed: u64) -> Result<()> {
+fn run(exe: &Path, server: Option<PathBuf>, sandbox: &Path, count: usize, length: Duration, port: u16, seed: u64) -> Result<()> {
     let mut rnd = StdRng::seed_from_u64(seed);
     let machine = |i: u16| Machine {
         exe: exe.to_owned(),
@@ -199,6 +237,7 @@ fn run(exe: &Path, sandbox: &Path, count: usize, length: Duration, port: u16, se
         process: None,
     };
     let mut pcs = [machine(1), machine(2)];
+    let mut server = server.map(|exe| Server { exe, data: sandbox.join("server"), port: port + 3, process: None });
     for i in 0..count {
         let file = format!("group {}/sub {}/file {i}.txt", i % 40, i % 400);
         write(&pcs[0].dir.join(file), &format!("content {i}\n").repeat(rnd.random_range(0..200)));
@@ -211,7 +250,8 @@ fn run(exe: &Path, sandbox: &Path, count: usize, length: Duration, port: u16, se
     for m in &mut pcs {
         m.start()?;
     }
-    link(&pcs[0], &pcs[1])?;
+    let code = server.as_mut().map(|s| s.start(1)).transpose()?;
+    link(&pcs[0], &pcs[1], code.as_ref().map(|c| c[0].as_str()))?;
     settle(&pcs[0], &pcs[1], Duration::from_secs(600))?;
     lap(format!("copy {count} files from one device to the other"));
     pcs[1].kill();
@@ -230,6 +270,10 @@ fn run(exe: &Path, sandbox: &Path, count: usize, length: Duration, port: u16, se
             kills += 1;
             thread::sleep(Duration::from_millis(rnd.random_range(0..800)));
             m.start()?;
+            if let Some(s) = server.as_mut().filter(|_| rnd.random_range(0..2) == 0) {
+                s.kill();
+                s.start(0)?;
+            }
             next_kill = start.elapsed() + Duration::from_millis(rnd.random_range(1500..4500));
         }
         thread::sleep(Duration::from_millis(rnd.random_range(0..60)));
@@ -245,9 +289,14 @@ fn run(exe: &Path, sandbox: &Path, count: usize, length: Duration, port: u16, se
     Ok(())
 }
 
-fn link(a: &Machine, b: &Machine) -> Result<()> {
-    a.post("setup", &json!({"role": "host", "dir": a.dir, "name": "one"}))?;
-    a.post("settings", &json!({"lan": true}))?;
+/// `code` is the one of the server, if the first device isn't the one that stores the files.
+fn link(a: &Machine, b: &Machine, code: Option<&str>) -> Result<()> {
+    if let Some(code) = code {
+        a.post("setup", &json!({"role": "member", "dir": a.dir, "name": "one", "code": code}))?;
+    } else {
+        a.post("setup", &json!({"role": "host", "dir": a.dir, "name": "one"}))?;
+        a.post("settings", &json!({"lan": true}))?;
+    }
     let mut code = Err(anyhow!("no code"));
     for _ in 0..50 {
         code = a.post("invite", &json!({}));
@@ -263,7 +312,7 @@ fn link(a: &Machine, b: &Machine) -> Result<()> {
 /// Does something random in the folder of a device.
 fn change(m: &Machine, rnd: &mut StdRng, op: usize, canary: &mut HashMap<String, String>) {
     let path = m.dir.join(format!("random {}/f{}.txt", rnd.random_range(0..5), rnd.random_range(0..30)));
-    match rnd.random_range(0..8) {
+    match rnd.random_range(0..9) {
         0..=3 => write(&path, &format!("{op} {}\n", rnd.random::<u64>()).repeat(rnd.random_range(0..3000))),
         4 => {
             let _ = fs::remove_file(path);
@@ -274,6 +323,18 @@ fn change(m: &Machine, rnd: &mut StdRng, op: usize, canary: &mut HashMap<String,
         6 => {
             let from = path.parent().unwrap_or(&m.dir);
             let _ = fs::rename(from, m.dir.join(format!("folder {}", rnd.random_range(0..4))));
+        }
+        7 => {
+            // A few MB of which only a bit changes.
+            let path = m.dir.join(format!("random {}/large {}.bin", rnd.random_range(0..5), rnd.random_range(0..2)));
+            let mut data = fs::read(&path).unwrap_or_default();
+            if data.len() < 2 << 20 {
+                data = (0..rnd.random_range(1 << 18..1 << 20)).flat_map(|_| rnd.random::<u64>().to_le_bytes()).collect();
+            }
+            let at = rnd.random_range(0..data.len());
+            data.splice(at..at, op.to_string().into_bytes());
+            let _ = path.parent().map(fs::create_dir_all);
+            let _ = fs::write(path, data);
         }
         _ => {
             // Nobody else touches it: it has to survive intact.

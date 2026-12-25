@@ -110,4 +110,16 @@ All dated 2026-12-24 or 2026-12-25. Status: accepted, except those marked *super
 
 **49. The current version is also kept in the main copy.** Leaving it only in the folder would save its space, but by the time a change is noticed the previous version is already gone from the folder, and with it the promise that anything can be restored.
 
-**50. A rented server that can't read anything is left for later.** It needs keys that only the devices have, encrypted names and another way of linking. Doing it halfway would be worse than not offering it.
+*(Superseded by 52.)* **50. A rented server that can't read anything is left for later.** It needs keys that only the devices have, encrypted names and another way of linking. Doing it halfway would be worse than not offering it.
+
+**51. Only the chunks that the other end lacks travel.** Both ends cut a content in the same places, so naming the chunks is enough to know which ones are missing. To send, the device asks for the list of those the server doesn't have; to receive, it takes the ones it already has from its own file. The whole content is still checked against its SHA-256 before it's accepted, so a mistake in this can cost a transfer, not a file. Files up to 1 MB go whole, because asking takes longer than sending them, and so does everything between the program and its own server, on the same computer. A device or a server from before still gets whole files.
+
+**52. Where the server is nobody's computer, files are encrypted end to end.** Everything comes from one 256-bit key that is created on the first device. Contents are encrypted by chunks, and names, dates and hashes together, tied to their path and version, so that the server can't swap them. The server knows each path by a code (HMAC), folder by folder: it needs to know what is inside what to do its work, and that is what it learns. The rules for conflicts, the trash and the versions are the same ones.
+
+**53. It's chosen when the data folder is created, and can't be changed.** `rust-box-server` creates it encrypted, and `-plain` asks for the opposite. A main copy on one's own computer isn't: that computer has the same files in its folder, so it would only add another key to lose. Mixing both in one store would make it impossible to say clearly what is protected.
+
+**54. The key travels in the link code.** That's what makes linking a device as easy as before. The codes of a linked device start with `RUST2` and carry it; those of the server start with `RUST1` and can't, so they also need the recovery key. The other side is that such a code has to be sent privately, and the panel says so. The server only keeps a check derived from the key, which tells it whether a device has the right one.
+
+**55. On an encrypted server, every device can link, unlink and empty the trash.** On one's own computer, only that computer does it. Here there is no such computer, and asking people to open a console on the server would push them to leave it for later.
+
+**56. What a malicious server can still do is said out loud.** It can lose the files, hide the latest changes or see sizes, amounts and times. Detecting an old copy that is served as new would take the devices talking to each other, without the server. The README says it, instead of promising more than there is.

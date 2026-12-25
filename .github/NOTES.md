@@ -10,9 +10,16 @@ Rust Box keeps one folder identical on all your computers, without going through
 
 The `linux` files run without a window, for example on a server.
 
+### New in this version
+
+- **Only what changed is sent.** Changing a bit of a large file no longer copies all of it again.
+- **The files can live on a rented server that can't read them.** They are encrypted end to end, names included. The [README](https://github.com/kilorito2/rust-box#on-a-server-you-dont-trust) explains how to set it up and what the server still sees.
+
+It works together with devices that have an earlier version, which keep sending whole files.
+
 ### Save the recovery key
 
-The earlier versions and the trash are stored compressed and encrypted on the main device. If you ever reinstall Windows or move them to another computer, you'll need the recovery key: the panel shows it in **Settings**. The files in your synced folder aren't encrypted; for that, turn on device encryption in Windows.
+The earlier versions and the trash are stored compressed and encrypted on the main device. If you ever reinstall Windows or move them to another computer, you'll need the recovery key: the panel shows it in **Settings**. If the files are on a server, the key you need is that of your devices, in the same place. The files in your synced folder aren't encrypted; for that, turn on device encryption in Windows.
 
 ### If something goes wrong
 

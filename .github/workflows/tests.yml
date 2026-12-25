@@ -33,6 +33,10 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - name: Syncing with end-to-end encryption
+        run: cargo test --locked -p rustbox-syncer
+        env:
+          RUSTBOX_TEST_SEALED: 1
 
   advisories:
     runs-on: ubuntu-latest
@@ -75,3 +79,7 @@ jobs:
         run: ./scripts/e2e.ps1 -Exe dist/RustBox.exe
       - name: Sudden kills
         run: cargo run --release --locked -p rustbox-stress -- -exe dist/RustBox.exe -files 1000 -seconds 60
+      - name: Sudden kills with an encrypted server
+        run: |
+          cargo build --release --locked -p rust-box-server
+          cargo run --release --locked -p rustbox-stress -- -exe dist/RustBox.exe -server target/release/rust-box-server.exe -files 1000 -seconds 60

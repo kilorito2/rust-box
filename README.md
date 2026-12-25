@@ -1,6 +1,6 @@
 # Rust Box
 
-One folder, identical on all your computers, without your files going through anyone's cloud. One of your devices stores the main copy; the others connect to it.
+One folder, identical on all your computers, without your files going through anyone's cloud. One of your devices stores the main copy; the others connect to it. If you prefer to rent a server, it stores the files without being able to read them.
 
 ![The Rust Box panel in the dark theme](docs/dark.png)
 
@@ -55,6 +55,27 @@ Windows protects the key, so only your account on that computer can open it. **I
 
 **This is not a backup.** If the disk of the main device breaks, the others keep their files, but the trash and the earlier versions are lost.
 
+## On a server you don't trust
+
+If the main computer can't stay on, the files can live on a rented Linux server instead. There they are **encrypted end to end**: each device encrypts contents, names and dates before sending them, and the server never gets the key.
+
+1. On the server, with port 47600 open, run this. Change `203.0.113.7` for its public address:
+   ```sh
+   ./rust-box-server-linux-amd64 -addr 0.0.0.0:47600 -public 203.0.113.7:47600 -data /srv/rustbox -codes 1
+   ```
+2. It shows a code. On your computer choose **On another device I already have** and paste it.
+3. **Save the recovery key** that the panel offers you. If you lose all your devices, nobody can open the files without it: not even whoever has the server.
+4. Add your other devices from **Devices**, **Link another device**. That code carries the key of your files, so send it through something private, not by email.
+
+What it doesn't hide or prevent:
+
+- The server sees how many files and folders there are and how they're nested, how large they are, when they change, and the names and addresses of your devices.
+- A server that acts in bad faith can delete the files, stop handing them over or go back to an old copy. It can't read them, change them or pass one off as another without your devices noticing.
+- If you unlink a device, it can't connect anymore, but it already had the key. If it was stolen, start over with a new data folder on the server.
+- It keeps the files, but it isn't a backup either: what is deleted by mistake can be restored only while it's in the trash.
+
+A data folder is encrypted end to end, or not, from the moment it's created. Those that already existed stay as they were, and `-plain` creates one that the server can read. When one of your own computers stores the main copy, it works as always: that computer can read it.
+
 ## Away from home
 
 The simplest and safest way is a VPN such as [Tailscale](https://tailscale.com) or WireGuard on both devices: the link code already includes those addresses. The other way is to open the program's port (47600, unless it was taken) on your router and enter your public address in Settings before creating the code.
@@ -63,7 +84,7 @@ The simplest and safest way is a VPN such as [Tailscale](https://tailscale.com) 
 
 - Only Windows has a program with a window. Linux has a command line server and client, and there is nothing for macOS yet.
 - It doesn't update itself: to update, open the new `.exe`.
-- A changed file is copied again in full.
+- When a large file changes, only the parts that changed are sent. Files up to 1 MB go whole, and so does what is sent to or from a device with a version before 0.11.
 - A change is noticed by the file's size and date. If a program replaces a file with another of exactly the same size and date, it goes unnoticed.
 - Links, permissions and temporary files (`*.tmp`, `*.part`, `~$*` and similar) aren't synced.
 - Every linked device sees every file: it's for one person or a family, not for giving out different permissions.
@@ -99,12 +120,12 @@ It's written in Rust, with plain HTML, CSS and JavaScript for the panel. You nee
 | | |
 |---|---|
 | `./demo.ps1` | two simulated devices in `sandbox/demo`, with their panels at <http://127.0.0.1:8080> and `:8081` |
-| `cargo test --workspace` | tests; they only write inside `sandbox` |
+| `cargo test --workspace` | tests; they only write inside `sandbox`. With `RUSTBOX_TEST_SEALED=1`, those of syncing run with end-to-end encryption |
 | `./scripts/e2e.ps1` | end to end with the real program |
-| `cargo run -p rustbox-stress` | thousands of files, random changes and sudden kills (first run `cargo build --release -p rust-box`) |
+| `cargo run -p rustbox-stress` | thousands of files, random changes and sudden kills (first run `cargo build --release -p rust-box`). With `-server`, against an encrypted server |
 | `./scripts/build.ps1` | builds `dist/` for this system, as in a release |
 
-To release, set the version in `Cargo.toml` and push a tag like `v0.10.0`: GitHub Actions tests, builds and leaves a draft with the text from `.github/NOTES.md`. `0.x` versions are marked as pre-releases.
+To release, set the version in `Cargo.toml` and push a tag like `v0.11.0`: GitHub Actions tests, builds and leaves a draft with the text from `.github/NOTES.md`. `0.x` versions are marked as pre-releases.
 
 ```
 crates/rust-box    the program people use
@@ -113,18 +134,22 @@ crates/app         configuration, life cycle and panel (web/ is the interface)
 crates/syncer      syncing one folder; decide.rs holds the rules
 crates/host        complete server: identity, port and cleanup
 crates/server      HTTP API      crates/meta  database      crates/storage  content
+crates/vault       keys, encryption and cutting into chunks
 crates/link        encrypted connection and linking     crates/api  contract between both ends
 crates/desktop     Windows: tray, installer and its window, dialogs     crates/logo  the logo
 ```
 
-Without a window, for example on a Linux server:
+Without a window there are `rust-box-server` ([how to use it](#on-a-server-you-dont-trust)) and `rust-box-client`:
 
 ```sh
-./rust-box-server-linux-amd64 -addr 0.0.0.0:47600 -data /srv/rustbox -codes 1   # shows a code
-./rust-box-client-linux-amd64 -dir ~/RustBox -code RUST1…                        # the code, only the first time
+./rust-box-client-linux-amd64 -dir ~/RustBox -code RUST…    # the code, only the first time
+./rust-box-client-linux-amd64 -dir ~/RustBox -key           # shows the recovery key of the files
+./rust-box-client-linux-amd64 -dir ~/RustBox -invite        # shows a code for another device
 ```
 
-On Linux the key of the main copy is in `store.key`, next to the data, and only its owner can read it: it protects a copy of the data that doesn't include that file, not the whole disk. `-key` shows the recovery key and `-recover` uses it.
+With a code created by the server when there are already linked devices, `-recover` also asks for the recovery key.
+
+The server encrypts its data folder with a key of its own, in `store.key`, which only its owner can read: it protects a copy of the data that doesn't include that file, not the whole disk. That key doesn't open files that are encrypted end to end. `-key` shows it and `-recover` uses it. On Linux, the client keeps the key of the files in `.rustbox/connection.json`, inside the synced folder, also only for its owner.
 
 ### Server API
 
