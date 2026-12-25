@@ -1,59 +1,47 @@
 #requires -Version 7
 <#
 .SYNOPSIS
-  Builds the programs to publish in ./dist, with their SHA-256 checksums.
+  Builds the programs for this system in ./dist, with their licenses and SHA-256 checksums.
+.DESCRIPTION
+  On Windows it builds RustBox.exe and, with -Arm, RustBox-arm64.exe (it needs clang). On
+  Linux, the server and the client without an interface, for this processor.
 .EXAMPLE
-  ./scripts/build.ps1 -Version 1.0.0
+  ./scripts/build.ps1
 #>
 [CmdletBinding()]
-param([ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '0.0.0')
+param([switch]$Arm)
 
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Push-Location (Split-Path $PSScriptRoot)
-$saved = $env:GOOS, $env:GOARCH, $env:CGO_ENABLED
+$saved = $env:CARGO_ENCODED_RUSTFLAGS
 try {
-    $env:CGO_ENABLED = '0'
     New-Item -ItemType Directory -Force dist | Out-Null
     Get-ChildItem dist -File | Where-Object Name -match '^(RustBox.*\.exe|rust-box-.*|SHA256SUMS\.txt|LICENSES\.txt)$' | Remove-Item
 
-    # The executable's icon, version and manifest.
-    $env:GOOS = ''; $env:GOARCH = ''
-    go run github.com/tc-hib/go-winres@v0.3.3 make --in cmd/rust-box/winres/winres.json --out cmd/rust-box/rsrc `
-        --arch amd64,arm64 --file-version "$Version.0" --product-version "$Version.0"
+    # The paths of whoever builds it have no business inside the program.
+    $cargo = $env:CARGO_HOME ? $env:CARGO_HOME : (Join-Path $HOME '.cargo')
+    $flags = @('-C', 'target-feature=+crt-static', "--remap-path-prefix=$cargo=cargo", "--remap-path-prefix=$PWD=rust-box")
+    $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
 
-    # Windows builds keep their symbols: without them, several antivirus engines are more suspicious.
-    $flags = "-X main.version=$Version"
-    $env:GOOS = 'windows'
-    $env:GOARCH = 'amd64'; go build -trimpath -ldflags "$flags -H windowsgui" -o dist/RustBox.exe ./cmd/rust-box
-    $env:GOARCH = 'arm64'; go build -trimpath -ldflags "$flags -H windowsgui" -o dist/RustBox-arm64.exe ./cmd/rust-box
-    $env:GOOS = 'linux'
-    foreach ($arch in 'amd64', 'arm64') {
-        $env:GOARCH = $arch
-        go build -trimpath -ldflags '-s -w' -o "dist/rust-box-server-linux-$arch" ./cmd/server
-        go build -trimpath -ldflags '-s -w' -o "dist/rust-box-client-linux-$arch" ./cmd/client
+    if ($IsWindows) {
+        $targets = @{ 'x86_64-pc-windows-msvc' = 'RustBox.exe' }
+        if ($Arm) { $targets['aarch64-pc-windows-msvc'] = 'RustBox-arm64.exe' }
+        foreach ($t in $targets.Keys) {
+            cargo build --release --locked --target $t -p rust-box
+            Copy-Item "target/$t/release/RustBox.exe" "dist/$($targets[$t])"
+        }
+    } else {
+        # musl: a single file that works on any distribution.
+        $cpu = (uname -m)
+        $t = "$cpu-unknown-linux-musl"
+        cargo build --release --locked --target $t -p rust-box-server -p rust-box-client
+        foreach ($p in 'server', 'client') { Copy-Item "target/$t/release/rust-box-$p" "dist/rust-box-$p-linux-$($cpu -replace 'x86_64', 'amd64' -replace 'aarch64', 'arm64')" }
     }
-
-    # The licenses of everything inside have to travel with the program.
-    $env:GOARCH = 'amd64'
-    $modules = foreach ($os in 'windows', 'linux') {
-        $env:GOOS = $os
-        go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}{{end}}' ./cmd/...
-    }
-    $modules = $modules | Sort-Object -Unique
-    $text = @("=== Rust Box ===", (Get-Content -Raw LICENSE), "Rust Box includes the following third-party software.", "", "=== Go ===", (Get-Content -Raw "$(go env GOROOT)/LICENSE"))
-    foreach ($m in $modules) {
-        $path, $ver, $dir = $m -split '\|'
-        $files = Get-ChildItem $dir -File | Where-Object Name -match '^(LICEN[CS]E|COPYING|NOTICE)'
-        if (-not $files) { throw "Can't find the license of $path" }
-        $text += "=== $path $ver ==="
-        $text += $files | ForEach-Object { Get-Content -Raw $_ }
-    }
-    $text -join "`n" | Set-Content dist/LICENSES.txt
-
+    & "$PSScriptRoot/licenses.ps1"
     & "$PSScriptRoot/checksums.ps1"
     Get-ChildItem dist -File | Format-Table Name, @{ n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } }
 } finally {
-    $env:GOOS, $env:GOARCH, $env:CGO_ENABLED = $saved
+    $env:CARGO_ENCODED_RUSTFLAGS = $saved
     Pop-Location
 }

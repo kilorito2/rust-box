@@ -13,9 +13,9 @@ $root = Split-Path $PSScriptRoot
 $box = Join-Path $root "sandbox/e2e/$(Get-Date -Format yyyyMMdd-HHmmss)"
 New-Item -ItemType Directory -Force $box | Out-Null
 if ($Exe) { $Exe = (Resolve-Path $Exe).Path } else {
-    $Exe = "$box/rust-box.exe"
     Push-Location $root
-    try { go build -o $Exe ./cmd/rust-box; if ($LASTEXITCODE) { throw "doesn't compile" } } finally { Pop-Location }
+    try { cargo build --release -p rust-box; if ($LASTEXITCODE) { throw "doesn't compile" } } finally { Pop-Location }
+    $Exe = "$root/target/release/RustBox.exe"
 }
 $a = "$box\One"; $b = "$box\Two"
 $pc1 = $pc2 = $null

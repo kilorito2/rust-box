@@ -1,13 +1,16 @@
 name: Tests
 on:
   push:
-    branches: [main]
+    branches: [main, rust]
   pull_request:
 permissions:
   contents: read
 concurrency:
   group: tests-${{ github.ref }}
   cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
 
 jobs:
   test:
@@ -16,42 +19,59 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-go@v7.1.0
+      - uses: actions/cache@v6.1.0
         with:
-          go-version-file: go.mod
-      - run: go vet ./...
-      - run: go test -race ./...
+          path: |
+            ~/.cargo/registry
+            target
+          key: test-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: test-${{ runner.os }}-
+      - run: rustup update stable --no-self-update && rustup component add clippy rustfmt
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
 
-  lint:
+  advisories:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-go@v7.1.0
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
-          go-version-file: go.mod
-      - name: Formatting
-        run: test -z "$(gofmt -l .)"
-      - run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
-      - run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+          tool: cargo-audit
+      - run: cargo audit
 
-  program:
-    runs-on: windows-latest
-    timeout-minutes: 20
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-go@v7.1.0
-        with:
-          go-version-file: go.mod
+      - run: sudo apt-get install -y musl-tools && rustup update stable --no-self-update && rustup target add x86_64-unknown-linux-musl
       - name: Build as in a release
         shell: pwsh
         run: ./scripts/build.ps1
+
+  program:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: program-${{ hashFiles('Cargo.lock') }}
+          restore-keys: program-
+      - run: rustup update stable --no-self-update; rustup target add aarch64-pc-windows-msvc
+      - name: Build as in a release
+        shell: pwsh
+        run: ./scripts/build.ps1 -Arm
       - name: End to end
         shell: pwsh
         run: ./scripts/e2e.ps1 -Exe dist/RustBox.exe
       - name: Sudden kills
-        shell: pwsh
-        run: go run ./tools/stress -exe dist/RustBox.exe -files 1000 -seconds 60
+        run: cargo run --release --locked -p rustbox-stress -- -exe dist/RustBox.exe -files 1000 -seconds 60

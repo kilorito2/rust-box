@@ -13,13 +13,13 @@ param([int]$Port = 8080, [switch]$NoBrowser)
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/scripts/devices.ps1"
 $box = Join-Path $PSScriptRoot 'sandbox/demo'
-$exe = Join-Path $PSScriptRoot 'bin/rust-box.exe'
+$exe = Join-Path $PSScriptRoot 'target/release/RustBox.exe'
 $devices = @()
 
 Write-Host 'Building...'
 Push-Location $PSScriptRoot
 try {
-    go build -o bin/ ./cmd/rust-box
+    cargo build --release -p rust-box
     if ($LASTEXITCODE) { throw "Couldn't build." }
 } finally { Pop-Location }
 
