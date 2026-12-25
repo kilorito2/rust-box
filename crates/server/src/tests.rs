@@ -1,0 +1,472 @@
+use std::convert::Infallible;
+use std::{fs, io};
+
+use data_encoding::HEXLOWER;
+use http_body_util::Full;
+use hyper::header::{CONNECTION, HeaderMap};
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use rustbox_api::{Status, query};
+use rustbox_testutil::TestDir;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::runtime::Runtime;
+use tokio::time::{sleep, timeout};
+
+use super::*;
+
+/// A server on a real connection. The order of the fields is the one they close in.
+struct Fixture {
+    rt: Runtime,
+    s: Arc<Server>,
+    addr: SocketAddr,
+    /// The key of device "pc1".
+    token: String,
+    dir: TestDir,
+}
+
+fn start() -> Fixture {
+    let dir = rustbox_testutil::dir();
+    let meta = Store::open(&dir.join("m.db")).unwrap();
+    let (_, token) = meta.add_device("pc1").unwrap();
+    let s = Server::new(Arc::new(meta), Disk::new(&dir.join("blobs")).unwrap());
+    let rt = Runtime::new().unwrap();
+    let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = s.clone();
+    rt.spawn(async move {
+        loop {
+            let (stream, from) = listener.accept().await.unwrap();
+            let s = server.clone();
+            let service = service_fn(move |mut req: Request<Incoming>| {
+                req.extensions_mut().insert(from);
+                let s = s.clone();
+                async move { Ok::<_, Infallible>(s.handle(req).await) }
+            });
+            tokio::spawn(hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), service));
+        }
+    });
+    Fixture { rt, s, addr, token, dir }
+}
+
+struct Answer {
+    what: String,
+    status: u16,
+    body: String,
+    headers: HeaderMap,
+}
+
+impl Answer {
+    #[track_caller]
+    fn expect(self, status: u16, contains: &str) -> Self {
+        assert!(self.status == status && self.body.contains(contains), "{}: {} {}; expected {status} with {contains:?}", self.what, self.status, self.body);
+        self
+    }
+
+    fn header(&self, name: &str) -> &str {
+        self.headers.get(name).map_or("", |v| v.to_str().unwrap())
+    }
+}
+
+type Pairs<'a> = &'a [(&'a str, &'a str)];
+
+impl Fixture {
+    /// Sends a request as "pc1", unless `headers` says otherwise.
+    fn send(&self, method: &str, route: &str, q: Pairs, body: &str, headers: Pairs) -> Answer {
+        self.rt.block_on(self.request(method, route, q, body, headers))
+    }
+
+    async fn request(&self, method: &str, route: &str, q: Pairs<'_>, body: &str, headers: Pairs<'_>) -> Answer {
+        let uri = format!("{route}?{}", query(q.iter().copied()));
+        let mut req = Request::builder().method(method).uri(&uri).header("host", "test").header(CONNECTION, "close");
+        if !headers.iter().any(|(k, _)| *k == "authorization") {
+            req = req.header(AUTHORIZATION, format!("Bearer {}", self.token));
+        }
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let io = TokioIo::new(TcpStream::connect(self.addr).await.unwrap());
+        let (mut client, connection) = hyper::client::conn::http1::handshake(io).await.unwrap();
+        tokio::spawn(connection);
+        let res = client.send_request(req.body(Full::new(Bytes::from(body.to_owned()))).unwrap()).await.unwrap();
+        let (parts, body) = res.into_parts();
+        let body = String::from_utf8(body.collect().await.unwrap().to_bytes().into()).unwrap();
+        Answer { what: format!("{method} {uri} {headers:?}"), status: parts.status.as_u16(), body, headers: parts.headers }
+    }
+
+    fn put(&self, q: Pairs, body: &str) -> Answer {
+        self.send("PUT", route::CONTENT, q, body, &[(header::SHA256, &sum(body))])
+    }
+
+    fn get(&self, route: &str, q: Pairs) -> Answer {
+        self.send("GET", route, q, "", &[])
+    }
+
+    /// Sends the head of a request written by hand and leaves the connection open.
+    async fn raw(&self, method: &str, path: &str, headers: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(self.addr).await.unwrap();
+        let head = format!("{method} {}?path={path} HTTP/1.1\r\nhost: test\r\nauthorization: Bearer {}\r\n{headers}\r\n", route::CONTENT, self.token);
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream
+    }
+
+    fn temporary(&self) -> usize {
+        fs::read_dir(self.dir.join("blobs").join("tmp")).unwrap().count()
+    }
+
+    fn active(&self) -> usize {
+        lock(&self.s.presence).values().map(|p| p.active).sum()
+    }
+}
+
+fn sum(s: &str) -> String {
+    HEXLOWER.encode(&Sha256::digest(s))
+}
+
+/// Waits for something that another task is about to do.
+#[track_caller]
+fn eventually(rt: &Runtime, what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..500 {
+        if done() {
+            return;
+        }
+        rt.block_on(async { sleep(Duration::from_millis(10)).await });
+    }
+    panic!("it never happened: {what}");
+}
+
+#[test]
+fn auth() {
+    let t = start();
+    for h in ["", "Bearer ", "Bearer other", &t.token, &format!("Basic {}", t.token)] {
+        for route in [route::FILES, route::CHANGES, route::STATUS, route::CONTENT, "/api/nonexistent"] {
+            let a = t.send("GET", route, &[], "", &[("authorization", h)]).expect(401, code::UNAUTHORIZED);
+            assert_eq!(a.header("www-authenticate"), "Bearer");
+        }
+    }
+    assert!(!t.s.devices().unwrap()[0].connected);
+}
+
+#[test]
+fn file_lifecycle() {
+    let t = start();
+    let p = ("path", "docs/año new #1 100%.txt");
+    t.put(&[p], "one").expect(200, r#""version":1"#);
+    t.put(&[p], "two").expect(409, code::VERSION_CONFLICT);
+    let base = ("baseVersion", "1");
+    t.send("PUT", route::CONTENT, &[p, base], "two", &[(header::SHA256, &sum("three"))]).expect(422, code::HASH_MISMATCH);
+    t.put(&[p, base], "two").expect(200, r#""version":2"#);
+
+    let a = t.get(route::CONTENT, &[p]).expect(200, "two");
+    assert_eq!((a.header(header::SHA256), a.header(header::VERSION), a.header("content-length")), (sum("two").as_str(), "2", "3"));
+    t.send("DELETE", route::CONTENT, &[p, base], "", &[]).expect(409, code::VERSION_CONFLICT);
+    t.send("DELETE", route::CONTENT, &[p, ("baseVersion", "2")], "", &[]).expect(200, r#""isDeleted":true"#);
+    t.get(route::CONTENT, &[p]).expect(404, code::NOT_FOUND);
+    t.get(route::CONTENT, &[p, ("version", "2")]).expect(200, "two"); // recover from the trash
+
+    let a = t.get(route::STATUS, &[]).expect(200, r#""isConnected":true"#);
+    let st: Status = serde_json::from_str(&a.body).unwrap();
+    t.get(route::HISTORY, &[("days", "14"), ("offset", "-180")]).expect(200, r#""changed":2,"deleted":1"#);
+    assert_eq!((st.activity.len(), st.file_count, st.devices.len()), (3, 0, 1), "{st:?}");
+}
+
+#[test]
+fn rejects_bad_input() {
+    let t = start();
+    for p in ["../outside.txt", r"..\outside.txt", "/abs", "C:/x", ".rustbox/state.db", ""] {
+        for m in ["GET", "PUT", "DELETE"] {
+            t.send(m, route::CONTENT, &[("path", p)], "x", &[(header::SHA256, &sum("x"))]).expect(400, code::INVALID_REQUEST);
+        }
+    }
+    t.send("PUT", route::CONTENT, &[("path", "a")], "x", &[]).expect(400, "the SHA-256 hash of the content is missing");
+    t.get(route::CHANGES, &[("since", "-1")]).expect(400, "since must be a non-negative integer");
+    t.get(route::FILES, &[("folder", "../x")]).expect(400, code::INVALID_REQUEST);
+    let periods: [Pairs; 5] = [
+        &[],
+        &[("days", "0"), ("offset", "0")],
+        &[("days", "9999"), ("offset", "0")],
+        &[("days", "7"), ("offset", "99999")],
+        &[("days", "7"), ("offset", "-9223372036854775808")],
+    ];
+    for q in periods {
+        t.get(route::HISTORY, q).expect(400, "invalid period");
+    }
+}
+
+#[test]
+fn pairing() {
+    let t = start();
+    t.s.meta.add_invite("SECRET", Duration::from_secs(3600)).unwrap();
+    let pair = |body: &str| t.send("POST", route::PAIR, &[], body, &[("authorization", "")]);
+    pair(r#"{"secret":"OTHER","name":"pc2"}"#).expect(403, code::BAD_INVITE);
+    pair(r#"{"secret":"SECRET","name":"../x"}"#).expect(400, code::INVALID_REQUEST);
+    for bad in
+        ["", "null", "[]", "{", r#"{"secret":"SECRET"}"#, r#"{"secret":1,"name":"pc2"}"#, &format!(r#"{}{{"secret":"SECRET","name":"pc2"}}"#, " ".repeat(5000))]
+    {
+        pair(bad).expect(400, "invalid device name");
+    }
+    pair(r#"{"name":"pc2"}"#).expect(403, code::BAD_INVITE);
+    let a = pair(r#"{"Secret":"SECRET","name":"pc2","new":[1]} and more"#).expect(200, r#""name":"pc2""#);
+    let paired: PairResponse = serde_json::from_str(&a.body).unwrap();
+    pair(r#"{"secret":"SECRET","name":"pc3"}"#).expect(403, code::BAD_INVITE);
+    let auth = format!("Bearer {}", paired.token);
+    t.send("GET", route::STATUS, &[], "", &[("authorization", &auth)]).expect(200, "pc2");
+    let devices = t.s.devices().unwrap();
+    assert!(devices.len() == 2 && devices[1].connected && !devices[0].connected, "{devices:?}");
+    t.s.meta.remove_device(devices[1].id).unwrap();
+    t.send("GET", route::STATUS, &[], "", &[("authorization", &auth)]).expect(401, code::UNAUTHORIZED);
+}
+
+#[test]
+fn link_restore_and_collect() {
+    let t = start();
+    let one = sum("one");
+    let link = |path| t.send("PUT", route::CONTENT, &[("path", path), ("link", "1")], "", &[(header::SHA256, &one)]);
+    link("a.txt").expect(404, code::CONTENT_MISSING);
+    t.send("PUT", route::CONTENT, &[("path", "a.txt")], "one", &[(header::SHA256, &one), (header::MTIME, "1700000000000")])
+        .expect(200, r#""mtimeMs":1700000000000"#);
+    link("folder/b.txt").expect(200, r#""size":3"#);
+    t.send("PUT", route::CONTENT, &[("path", "empty"), ("dir", "1")], "", &[]).expect(200, r#""isDir":true"#);
+    t.get(route::CONTENT, &[("path", "empty")]).expect(404, code::NOT_FOUND);
+    t.get(route::FILES, &[("folder", "folder")]).expect(200, "folder/b.txt");
+    t.get(route::FILES, &[("q", "B.T")]).expect(200, "folder/b.txt");
+
+    let a = ("path", "a.txt");
+    let restore = |q: Pairs| t.send("POST", route::RESTORE, q, "", &[]);
+    t.put(&[a, ("baseVersion", "1")], "two").expect(200, "");
+    restore(&[a, ("version", "1")]).expect(200, r#""version":3"#);
+    t.get(route::CONTENT, &[a]).expect(200, "one");
+    t.get(route::VERSIONS, &[a]).expect(200, r#""version":2"#);
+    t.get(route::VERSIONS, &[("path", "nothing")]).expect(404, code::NOT_FOUND);
+
+    let c = ("path", "c.txt");
+    t.put(&[c], "three").expect(200, "");
+    t.send("DELETE", route::CONTENT, &[c, ("baseVersion", "1")], "", &[]).expect(200, "");
+    t.get(route::TRASH, &[]).expect(200, "c.txt");
+    t.s.meta.empty_trash("").unwrap();
+    // An upload in progress with that content holds back the cleanup.
+    let (hold, second) = (t.s.hold(&sum("three")), t.s.hold(&sum("three")));
+    drop(second);
+    assert_eq!(t.s.collect().unwrap(), 0, "cleaned up something in use");
+    drop(hold);
+    assert!(lock(&t.s.busy).is_empty());
+    assert_eq!(t.s.collect().unwrap(), 5);
+    assert_eq!(t.s.collect().unwrap(), 0);
+    restore(&[c, ("version", "2")]).expect(404, code::NOT_FOUND);
+    t.get(route::CONTENT, &[a, ("version", "2")]).expect(200, "two"); // old versions are still there
+}
+
+#[test]
+fn methods_and_unknown_routes() {
+    let t = start();
+    t.put(&[("path", "a")], "hello").expect(200, "");
+    let a = t.send("HEAD", route::CONTENT, &[("path", "a")], "", &[]).expect(200, "");
+    assert_eq!((a.header("content-length"), a.header(header::SHA256), a.body.as_str()), ("5", sum("hello").as_str(), ""));
+    let status = t.send("HEAD", route::STATUS, &[], "", &[]).expect(200, "");
+    assert!(status.header("content-length").parse::<u32>().unwrap() > 0 && status.body.is_empty());
+    for (method, route, allow) in [
+        ("POST", route::CONTENT, "DELETE, GET, HEAD, PUT"),
+        ("GET", route::RESTORE, "POST"),
+        ("DELETE", route::STATUS, "GET, HEAD"),
+        ("PUT", route::FILES, "GET, HEAD"),
+    ] {
+        assert_eq!(t.send(method, route, &[], "", &[]).expect(405, "Method Not Allowed").header("allow"), allow);
+    }
+    for (method, route) in [("GET", "/"), ("GET", "/api/nonexistent"), ("GET", route::PAIR), ("GET", "/api/v1/files/")] {
+        let a = t.send(method, route, &[], "", &[]).expect(404, "404 page not found");
+        assert_eq!(a.header("content-type"), "text/plain; charset=utf-8");
+        assert_eq!(a.header("content-security-policy"), "default-src 'none'; frame-ancestors 'none'");
+        assert_eq!((a.header("x-content-type-options"), a.header("cache-control")), ("nosniff", "no-store"));
+    }
+}
+
+/// Large enough to travel in many pieces.
+fn large() -> String {
+    (0..400_000).map(|i| format!("{i:09}\n")).collect()
+}
+
+#[test]
+fn large_files() {
+    let t = start();
+    let data = large();
+    t.put(&[("path", "big")], &data).expect(200, &format!(r#""size":{}"#, data.len()));
+    let a = t.get(route::CONTENT, &[("path", "big")]);
+    assert!(a.status == 200 && a.body == data && a.header("content-length") == data.len().to_string());
+    assert!(lock(&t.s.busy).is_empty() && t.temporary() == 0);
+}
+
+#[test]
+fn same_content_at_once() {
+    let t = start();
+    let (data, paths) = (large(), ["a", "b", "c", "d"]);
+    let hash = sum(&data);
+    t.rt.block_on(async {
+        let upload = async |path| {
+            t.request("PUT", route::CONTENT, &[("path", path)], &data, &[(header::SHA256, &hash)]).await.expect(200, "");
+        };
+        tokio::join!(upload(paths[0]), upload(paths[1]), upload(paths[2]), upload(paths[3]));
+    });
+    for path in paths {
+        assert!(t.get(route::CONTENT, &[("path", path)]).body == data, "{path}");
+    }
+    assert!(lock(&t.s.busy).is_empty() && t.temporary() == 0);
+}
+
+/// Two devices upload to the same path at once and both are accepted at first. What the
+/// loser sent is removed by the cleanup, unless another path uses it.
+#[test]
+fn losing_upload_leaves_nothing() {
+    let t = start();
+    let (winner, loser) = ("winner", "loser!");
+    for used_elsewhere in [false, true] {
+        let path = if used_elsewhere { "b" } else { "a" };
+        t.rt.block_on(async {
+            let begin = async |data| t.raw("PUT", path, &format!("connection: close\r\ncontent-length: 6\r\n{}: {}\r\n", header::SHA256, sum(data))).await;
+            let mut streams = [(begin(winner).await, winner, "HTTP/1.1 200"), (begin(loser).await, loser, "HTTP/1.1 409")];
+            timeout(Duration::from_secs(10), async {
+                while t.temporary() < 2 {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("both were accepted");
+            for (stream, data, status) in &mut streams {
+                stream.write_all(data.as_bytes()).await.unwrap();
+                let mut got = String::new();
+                stream.read_to_string(&mut got).await.unwrap();
+                assert!(got.starts_with(*status), "{data}: {got}");
+            }
+        });
+        assert_eq!(t.s.meta.garbage("", 10).unwrap(), [sum(loser)]);
+        if used_elsewhere {
+            t.put(&[("path", "other")], loser).expect(200, "");
+        }
+        assert_eq!(t.s.collect().unwrap(), if used_elsewhere { 0 } else { 6 });
+        assert_eq!(t.s.disk.has(&sum(loser)).unwrap(), used_elsewhere.then_some(6));
+        assert!(t.s.meta.garbage("", 10).unwrap().is_empty());
+        t.get(route::CONTENT, &[("path", path)]).expect(200, winner);
+    }
+    t.get(route::CONTENT, &[("path", "other")]).expect(200, loser);
+}
+
+/// A client that vanishes half way leaves nothing behind, not even if what arrived
+/// matches the hash: it hadn't said that was all.
+#[test]
+fn vanishing_client() {
+    let t = start();
+    let hash = sum("hello");
+    for (length, sent) in
+        [("content-length: 1000000", "x".repeat(300_000)), ("content-length: 6", "hello".into()), ("transfer-encoding: chunked", "5\r\nhello\r\n".into())]
+    {
+        let mut stream = t.rt.block_on(t.raw("PUT", "a", &format!("{length}\r\n{}: {hash}\r\n", header::SHA256)));
+        t.rt.block_on(stream.write_all(sent.as_bytes())).unwrap();
+        eventually(&t.rt, "the upload started", || t.temporary() == 1);
+        assert!(t.active() == 1 && t.s.devices().unwrap()[0].connected);
+        assert_eq!(lock(&t.s.busy).get(&hash), Some(&1));
+        drop(stream);
+        eventually(&t.rt, "the upload was undone", || t.temporary() == 0 && lock(&t.s.busy).is_empty() && t.active() == 0);
+        assert_eq!(t.s.disk.has(&hash).unwrap(), None);
+        t.get(route::CONTENT, &[("path", "a")]).expect(404, code::NOT_FOUND);
+    }
+}
+
+/// A device that is downloading something large is connected, even if it takes hours.
+#[test]
+fn connected_while_downloading() {
+    let t = start();
+    let data = "x".repeat(32 << 20); // more than what fits in the network buffers
+    t.put(&[("path", "big")], &data).expect(200, "");
+    eventually(&t.rt, "the upload ended", || t.active() == 0);
+    let mut stream = t.rt.block_on(t.raw("GET", "big", "connection: close\r\n"));
+    t.rt.block_on(stream.read_exact(&mut [0; 100])).unwrap();
+    t.rt.block_on(async { sleep(Duration::from_millis(300)).await });
+    lock(&t.s.presence).values_mut().for_each(|p| p.last -= CONNECTED_FOR);
+    assert!(t.active() == 1 && t.s.devices().unwrap()[0].connected);
+    let mut rest = Vec::new();
+    t.rt.block_on(stream.read_to_end(&mut rest)).unwrap();
+    assert!(rest.len() > data.len() - 100 && rest.ends_with(b"xxx"));
+    eventually(&t.rt, "the download ended", || t.active() == 0);
+
+    let stream = t.rt.block_on(t.raw("GET", "big", "")); // and one that is abandoned
+    eventually(&t.rt, "the download started", || t.active() == 1);
+    drop(stream);
+    eventually(&t.rt, "the download was abandoned", || t.active() == 0);
+}
+
+/// Whoever uploads something that is going to be rejected finds out why, instead of
+/// having the connection reset.
+#[test]
+fn early_rejection() {
+    let t = start();
+    t.put(&[("path", "a")], "one").expect(200, "");
+    let data = "x".repeat(4 << 20);
+    for _ in 0..5 {
+        t.put(&[("path", "a")], &data).expect(409, code::VERSION_CONFLICT);
+        t.send("PUT", route::CONTENT, &[("path", "a")], &data, &[("authorization", "")]).expect(401, code::UNAUTHORIZED);
+    }
+    // One that never finishes sending doesn't hold on to the connection.
+    t.rt.block_on(async {
+        let mut stream = t.raw("PUT", "a", &format!("content-length: 1000\r\n{}: {}\r\n", header::SHA256, sum("x"))).await;
+        let mut got = String::new();
+        timeout(Duration::from_secs(10), stream.read_to_string(&mut got)).await.expect("it stays open").unwrap();
+        assert!(got.starts_with("HTTP/1.1 409") && got.contains(code::VERSION_CONFLICT), "{got}");
+    });
+    assert_eq!(t.temporary(), 0);
+}
+
+/// Asking before sending: a conflict is known without sending the content.
+#[test]
+fn expect_continue() {
+    let t = start();
+    let headers = format!("connection: close\r\nexpect: 100-continue\r\ncontent-length: 5\r\n{}: {}\r\n", header::SHA256, sum("hello"));
+    t.rt.block_on(async {
+        let mut stream = t.raw("PUT", "a", &headers).await;
+        let mut head = [0; 25];
+        stream.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"HTTP/1.1 100 Continue\r\n\r\n");
+        stream.write_all(b"hello").await.unwrap();
+        let mut got = String::new();
+        stream.read_to_string(&mut got).await.unwrap();
+        assert!(got.starts_with("HTTP/1.1 200"), "{got}");
+
+        let mut stream = t.raw("PUT", "A", &headers).await;
+        got.clear();
+        stream.read_to_string(&mut got).await.unwrap();
+        assert!(got.starts_with("HTTP/1.1 409"), "{got}");
+    });
+}
+
+#[test]
+fn missing_content() {
+    let t = start();
+    t.put(&[("path", "a")], "hello").expect(200, "");
+    let hash = sum("hello");
+    let file = t.dir.join("blobs").join(&hash[..2]).join(&hash);
+    fs::write(&file, "he").unwrap(); // damaged: the size falls short, so it can't pass for good
+    t.rt.block_on(async {
+        let mut stream = t.raw("GET", "a", "connection: close\r\n").await;
+        let mut got = Vec::new();
+        let _: io::Result<usize> = stream.read_to_end(&mut got).await;
+        assert!(!got.ends_with(b"hello"));
+    });
+    fs::remove_file(file).unwrap();
+    t.get(route::CONTENT, &[("path", "a")]).expect(500, "the server couldn't read the content");
+}
+
+#[test]
+fn a_panic_is_a_failure() {
+    let rt = Runtime::new().unwrap();
+    rt.block_on(async {
+        let failed = |r: Reply| matches!(r, Err(Fail::Internal(_)));
+        assert!(failed(catch(async { panic!("on purpose") }).await));
+        assert!(failed(
+            catch(async {
+                sleep(Duration::from_millis(1)).await;
+                panic!("on purpose")
+            })
+            .await
+        ));
+        assert!(failed(blocking(|| panic!("on purpose")).await));
+    });
+}

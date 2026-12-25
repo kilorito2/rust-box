@@ -15,14 +15,15 @@ rustbox-meta = { path = "../meta" }
 rustbox-storage = { path = "../storage" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-thiserror = "2.0.24"
 time = "0.3.55"
 tokio = { version = "1.55.0", features = ["full"] }
 tracing = "0.1.45"
 
 [dev-dependencies]
+data-encoding = "2.11.1"
 hyper-util = { version = "0.1.22", features = ["full"] }
 rustbox-testutil = { path = "../testutil" }
+sha2 = "0.11.3"
 
 [lints]
 workspace = true

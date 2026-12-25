@@ -58,6 +58,13 @@ impl Store {
         Ok(query.query_map((after, to_limit(limit)), |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Lists a content that was stored but may not have been recorded, so the cleanup
+    /// looks at it. Listing one that is in use does no harm.
+    pub fn discard(&self, sha: &str) -> Result<()> {
+        self.db().execute("INSERT OR IGNORE INTO garbage VALUES (?)", [sha])?;
+        Ok(())
+    }
+
     /// Tells whether any recoverable version uses that content.
     pub fn in_use(&self, sha: &str) -> Result<bool> {
         Ok(self.db().query_row("SELECT EXISTS (SELECT 1 FROM versions WHERE sha256=? AND purged=0)", [sha], |r| r.get(0))?)
