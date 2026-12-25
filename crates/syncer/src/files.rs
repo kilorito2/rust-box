@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use anyhow::anyhow;
 use bytes::Bytes;
 use data_encoding::{BASE32_NOPAD, HEXLOWER};
-use rustbox_api::META_DIR;
+use rustbox_api::{META_DIR, key};
 use sha2::{Digest, Sha256};
 use time::format_description::BorrowedFormatItem;
 use time::macros::format_description;
@@ -199,7 +199,7 @@ impl Folder {
         let now = local_now();
         for n in 1..1000 {
             let dst = conflict_name(p, &self.client, now, n);
-            if self.look(&dst)?.is_none() {
+            if !self.taken(&dst)? {
                 if let Some((dir, _)) = dst.rsplit_once('/') {
                     self.root.mkdir_all(dir, false)?;
                 }
@@ -208,6 +208,21 @@ impl Folder {
             }
         }
         Err(anyhow!("too many conflict copies").into())
+    }
+
+    /// Whether there is something with that name, or with one that differs only in case:
+    /// Linux allows both at once, but they couldn't be synced.
+    fn taken(&self, p: &str) -> Result<bool, Fault> {
+        if self.look(p)?.is_some() {
+            return Ok(true);
+        }
+        let dir = p.rsplit_once('/').map_or(".", |(dir, _)| dir);
+        let entries = match self.root.read_dir(dir) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            entries => entries?,
+        };
+        let name = key(base_name(p));
+        Ok(entries.iter().any(|e| e.name.to_str().is_some_and(|n| key(n) == name)))
     }
 
     /// Sets aside whatever prevents creating `p`: a file where a folder is needed, or a
@@ -489,6 +504,22 @@ mod tests {
         assert!(rustbox_api::validate_path(&long).is_ok() && long.ends_with(").txt"), "{long}");
         let odd = conflict_name(&("a.".to_owned() + &"x".repeat(100)), "pc1", at, 1);
         assert!(odd.ends_with("x (conflict pc1 2026-12-24 15.04.05)"), "{odd}");
+    }
+
+    /// Not even if both are made within the same second.
+    #[test]
+    fn conflict_copies_never_differ_only_in_case() {
+        let dir = rustbox_testutil::dir();
+        let f = open(&dir);
+        fs::create_dir(dir.join("d")).unwrap();
+        for within in ["", "d/"] {
+            let copies = ["a.txt", "A.TXT", "a.TXT"].map(|name| {
+                fs::write(dir.join("d/new"), name).unwrap();
+                f.to_conflict("d/new", &format!("{within}{name}")).unwrap()
+            });
+            let keys: std::collections::HashSet<_> = copies.iter().map(|c| key(c)).collect();
+            assert_eq!(keys.len(), 3, "{copies:?}");
+        }
     }
 
     #[test]
