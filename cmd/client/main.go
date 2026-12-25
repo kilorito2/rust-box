@@ -46,7 +46,7 @@ func run(dir, code, name string, poll time.Duration, keep int, log *slog.Logger)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	p, err := connection(ctx, filepath.Join(dir, api.MetaDir, "conexion.json"), code, name)
+	p, err := connection(ctx, filepath.Join(dir, api.MetaDir, "connection.json"), code, name)
 	if err != nil {
 		return err
 	}
