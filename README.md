@@ -1,18 +1,47 @@
-# Rust Box
+<div align="center">
 
-One folder, identical on all your computers, without your files going through anyone's cloud. One of your devices stores the main copy; the others connect to it. If you prefer to rent a server, it stores the files without being able to read them.
+<img src="docs/banner.svg" alt="Rust Box: one folder, identical on all your computers, without anyone's cloud" width="100%">
 
-![The Rust Box panel in the dark theme](docs/dark.png)
+<br>
 
-| Light | Glass |
+[![Release](https://img.shields.io/github/v/release/kilorito2/rust-box?include_prereleases&label=beta&color=f0803c&style=for-the-badge)](https://github.com/kilorito2/rust-box/releases)
+[![Tests](https://img.shields.io/github/actions/workflow/status/kilorito2/rust-box/tests.yml?branch=main&label=tests&style=for-the-badge)](https://github.com/kilorito2/rust-box/actions/workflows/tests.yml)
+![Windows 10 and 11](https://img.shields.io/badge/windows-10%20%7C%2011-3a78bd?style=for-the-badge)
+[![Written in Rust](https://img.shields.io/badge/written%20in-rust-a883ab?style=for-the-badge)](#development)
+[![MIT license](https://img.shields.io/badge/license-MIT-17408c?style=for-the-badge)](LICENSE)
+
+### [⬇&nbsp; Download for Windows](https://github.com/kilorito2/rust-box/releases)
+
+[Install](#install) &nbsp;•&nbsp; [Where the files live](#where-the-files-live) &nbsp;•&nbsp; [Your own server](#on-a-server-you-dont-trust) &nbsp;•&nbsp; [Limits](#limits) &nbsp;•&nbsp; [Development](#development)
+
+</div>
+
+Save a file on one computer and it shows up on the others. No account, no subscription and no company in the middle: your devices talk to each other, always encrypted. It's a single program, with its own panel and installer.
+
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/light.png">
+  <img src="docs/dark.png" alt="The Rust Box panel: files, connected devices and the changes of the last 14 days">
+</picture>
+
+> [!NOTE]
+> **It's in beta.** It was tested on virtual machines running Windows 11, but on few real networks so far. Start with a test folder.
+
+## What it does
+
+| | |
 |---|---|
-| ![Light theme](docs/light.png) | ![Glass theme](docs/glass.png) |
-
-**It's in beta.** It was tested on virtual machines running Windows 11, but on few real networks so far. Start with a test folder.
+| ⚡ **Sends only what changed** | Changing one byte of a 60 MB file moved 3.5 MB between two devices, up and down, instead of 120 MB. |
+| 🔒 **Encrypts end to end** | On a rented server, contents, names and dates are stored without the server being able to read them. |
+| 🤝 **Never picks a winner for you** | If two people change the same file at once, both versions stay. |
+| 🕓 **Remembers** | Deleted files and earlier versions can be restored from the panel. |
+| 🔌 **Survives power cuts** | A file is never left half written. It was tested with sudden kills in the middle of hundreds of random changes. |
+| 🪶 **Takes up little** | One `.exe` of about 12 MB. The main copy is compressed and stores what repeats only once. |
 
 ## Install
 
 It needs Windows 10 or 11.
+
+<img src="docs/install.png" alt="The setup window" width="400" align="right">
 
 1. Download `RustBox.exe` from the [Releases](https://github.com/kilorito2/rust-box/releases) page, open it and choose **Install**. If your device has an ARM processor, get `RustBox-arm64.exe`.
 2. If your browser or Windows warns you, see [About the warnings](#about-the-warnings).
@@ -20,9 +49,9 @@ It needs Windows 10 or 11.
 4. On that computer go to **Devices**, **Link another device**, and copy the code. If Windows asks about network access, choose *Allow*.
 5. Install it on the other computer, choose **On another device I already have** and paste the code.
 
-![The setup window](docs/install.png)
+<br clear="right">
 
-From then on, everything happens in the folder: what you save on one device shows up on the others. The icon next to the clock tells you how it's going.
+From then on, everything happens in the folder. The icon next to the clock tells you how it's going.
 
 It installs without administrator rights; Windows may only ask for them to allow connections on the main computer. You can uninstall it from *Installed apps* in Windows; your files stay where they are.
 
@@ -36,24 +65,60 @@ The program isn't digitally signed yet, and a new unsigned program has no reputa
 
 Don't take our word for it. Compare the file's hash with `SHA256SUMS.txt` on the release page: `Get-FileHash RustBox.exe`. You can also [build it yourself](#development).
 
+## Pick your look
+
+Light, dark or glass, or let it follow Windows.
+
+| Light | Dark | Glass |
+|---|---|---|
+| ![Light theme](docs/light.png) | ![Dark theme](docs/dark.png) | ![Glass theme](docs/glass.png) |
+
 ## What happens to your files
 
-- **Two people change the same thing at once:** both versions stay. One is called `name (conflict <device> <date>).ext`.
-- **One deletes and another changes:** the change stays.
-- **Deleting:** it goes to the trash, and you can restore it from the panel. You can also go back to an earlier version.
-- **The main device is off:** you keep working and everything catches up when it comes back.
-- **The power goes out halfway through a copy:** a file is never left half written; it resumes when you turn the computer on.
-- **The whole folder disappears** (an external disk that was unplugged, for example): it stops and asks you. It doesn't take it as you having deleted everything.
+| If… | Rust Box… |
+|---|---|
+| two people change the same thing at once | keeps both versions. One is called `name (conflict <device> <date>).ext` |
+| one deletes and another changes | keeps the change |
+| you delete something | moves it to the trash, and you can restore it from the panel. You can also go back to an earlier version |
+| the main device is off | lets you keep working, and everything catches up when it comes back |
+| the power goes out halfway through a copy | never leaves a file half written, and resumes when you turn the computer on |
+| the whole folder disappears, like an external disk that was unplugged | stops and asks you. It doesn't take it as you having deleted everything |
 
-Deleted files and earlier versions are kept forever, unless you choose a time limit in Settings. That's also where you change the appearance: automatic, light, dark or glass.
+Deleted files and earlier versions are kept forever, unless you choose a time limit in Settings.
+
+## Where the files live
+
+Every device has the whole folder. One place also stores the **main copy**, with the earlier versions and the trash, and you choose where:
+
+```mermaid
+flowchart LR
+    subgraph own["On one of your computers"]
+        direction LR
+        A["Home PC<br>+ main copy"] <--> B["Laptop"]
+        A <--> C["Office PC"]
+    end
+    subgraph rented["On a rented server"]
+        direction LR
+        D["Home PC 🔑"] <--> S["Server<br>can't read anything"]
+        E["Laptop 🔑"] <--> S
+    end
+```
+
+| | One of your computers | A rented server |
+|---|---|---|
+| Who can read the main copy | that computer | only your devices |
+| Has to be on to sync | that computer | the server |
+| Best for | home or a small office | devices that are rarely on at the same time |
+| How | choose **On this device** when installing | [follow these steps](#on-a-server-you-dont-trust) |
 
 ## The main copy and its recovery key
 
-The main copy, with the earlier versions and the trash, is stored compressed and encrypted (AES-256-GCM). What repeats is stored once: changing a piece of a large file adds only that piece, not the whole file again. File names, sizes and dates aren't encrypted.
+On your computer, the main copy is stored compressed and encrypted (AES-256-GCM). What repeats is stored once: changing a piece of a large file adds only that piece, not the whole file again. File names, sizes and dates aren't encrypted.
 
 Windows protects the key, so only your account on that computer can open it. **If Windows is reinstalled or you move the main copy to another computer, you need the recovery key.** You'll find it in **Settings**: print it or keep it in a password manager. Without it, nobody can open the earlier versions or the trash. The files in your folders don't depend on it.
 
-**This is not a backup.** If the disk of the main device breaks, the others keep their files, but the trash and the earlier versions are lost.
+> [!IMPORTANT]
+> **This is not a backup.** If the disk of the main device breaks, the others keep their files, but the trash and the earlier versions are lost.
 
 ## On a server you don't trust
 
@@ -111,8 +176,6 @@ Releases are **not signed yet**. The plan is to apply for free code signing for 
 - Releases are built from this repository by GitHub Actions, and each one is reviewed by hand before it's published.
 - Privacy policy: see [Privacy](#privacy).
 
----
-
 ## Development
 
 It's written in Rust, with plain HTML, CSS and JavaScript for the panel. You need [Rust](https://rustup.rs) (stable, with the Visual Studio C++ build tools on Windows) and PowerShell 7.
@@ -127,6 +190,9 @@ It's written in Rust, with plain HTML, CSS and JavaScript for the panel. You nee
 
 To release, set the version in `Cargo.toml` and push a tag like `v0.11.0`: GitHub Actions tests, builds and leaves a draft with the text from `.github/NOTES.md`. `0.x` versions are marked as pre-releases.
 
+<details>
+<summary><b>How the code is organized</b></summary>
+
 ```
 crates/rust-box    the program people use
 crates/server-cli  server without a window     crates/client-cli  client without a window
@@ -138,6 +204,8 @@ crates/vault       keys, encryption and cutting into chunks
 crates/link        encrypted connection and linking     crates/api  contract between both ends
 crates/desktop     Windows: tray, installer and its window, dialogs     crates/logo  the logo
 ```
+
+</details>
 
 Without a window there are `rust-box-server` ([how to use it](#on-a-server-you-dont-trust)) and `rust-box-client`:
 

@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 440" role="img" aria-labelledby="title">
+  <title id="title">Rust Box: a change made on the laptop goes into the box and comes out on the home and office computers</title>
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1"><stop stop-color="#17408c"/><stop offset=".46" stop-color="#3a78bd"/><stop offset=".8" stop-color="#a883ab"/><stop offset="1" stop-color="#e2906f"/></linearGradient>
+    <linearGradient id="shade"><stop stop-color="#071330" stop-opacity=".62"/><stop offset=".62" stop-color="#071330" stop-opacity=".12"/><stop offset="1" stop-color="#071330" stop-opacity=".3"/></linearGradient>
+    <linearGradient id="glass" x2="0" y2="1"><stop stop-color="#fff" stop-opacity=".26"/><stop offset="1" stop-color="#fff" stop-opacity=".12"/></linearGradient>
+    <filter id="blur" x="-50%" y="-100%" width="200%" height="300%"><feGaussianBlur stdDeviation="34"/></filter>
+    <filter id="soft" x="-50%" y="-300%" width="200%" height="700%"><feGaussianBlur stdDeviation="16"/></filter>
+    <clipPath id="page"><rect width="1280" height="440" rx="28"/></clipPath>
+    <clipPath id="lid"><path d="M0 0h64v28.5H53L33 38h-2L11 28.5H0z"/></clipPath>
+  </defs>
+  <style>
+    text { font-family: "Segoe UI Variable Display", "Segoe UI", -apple-system, system-ui, "Helvetica Neue", Arial, sans-serif; fill: #fff; }
+    .dot { opacity: 0; animation: 9s linear infinite; }
+    .home { offset-path: path("M822 202C910 180 930 92 1010 92"); }
+    .laptop { offset-path: path("M822 220H1010"); }
+    .office { offset-path: path("M822 238C910 260 930 348 1010 348"); }
+    .in1 { animation-name: in; }
+    .out1 { animation-name: out; }
+    .in2 { animation-name: in; animation-delay: -6s; }
+    .out2 { animation-name: out; animation-delay: -6s; }
+    .in3 { animation-name: in; animation-delay: -3s; }
+    .out3 { animation-name: out; animation-delay: -3s; }
+    @keyframes in { 0% { offset-distance: 100%; opacity: 0; } 2% { opacity: 1; } 11% { offset-distance: 0%; opacity: 1; } 12%, 100% { offset-distance: 0%; opacity: 0; } }
+    @keyframes out { 0%, 14% { offset-distance: 0%; opacity: 0; } 15% { opacity: 1; } 25% { offset-distance: 100%; opacity: 1; } 27%, 100% { offset-distance: 100%; opacity: 0; } }
+    @media (prefers-reduced-motion: reduce) { .dot { animation: none; } }
+  </style>
+  <g clip-path="url(#page)">
+    <rect width="1280" height="440" fill="url(#sky)"/>
+    <g filter="url(#blur)">
+      <ellipse cx="930" cy="96" rx="260" ry="44" fill="#fff" opacity=".42"/>
+      <ellipse cx="1210" cy="160" rx="170" ry="38" fill="#fff" opacity=".36"/>
+      <ellipse cx="180" cy="330" rx="300" ry="42" fill="#ffd9c2" opacity=".45"/>
+      <ellipse cx="780" cy="450" rx="460" ry="62" fill="#ff9d6e" opacity=".8"/>
+    </g>
+    <rect width="1280" height="440" fill="url(#shade)"/>
+
+    <text x="72" y="208" font-size="104" font-weight="600" letter-spacing="-3">Rust Box</text>
+    <text x="78" y="264" font-size="26">One folder, identical on all your computers.</text>
+    <text x="78" y="300" font-size="26">Without anyone's cloud.</text>
+
+    <g fill="none" stroke="#fff" stroke-opacity=".5" stroke-width="2" stroke-dasharray="2 8" stroke-linecap="round">
+      <path d="M822 202C910 180 930 92 1010 92"/><path d="M822 220H1010"/><path d="M822 238C910 260 930 348 1010 348"/>
+    </g>
+    <g>
+      <circle class="dot laptop in1" r="8" fill="#6ff0bb"/><circle class="dot home out1" r="8" fill="#6ff0bb"/><circle class="dot office out1" r="8" fill="#6ff0bb"/>
+      <circle class="dot home in2" r="8" fill="#ffd35c"/><circle class="dot laptop out2" r="8" fill="#ffd35c"/><circle class="dot office out2" r="8" fill="#ffd35c"/>
+      <circle class="dot office in3" r="8" fill="#8cc6ff"/><circle class="dot home out3" r="8" fill="#8cc6ff"/><circle class="dot laptop out3" r="8" fill="#8cc6ff"/>
+    </g>
+
+    <ellipse cx="744" cy="322" rx="92" ry="14" fill="#071330" opacity=".45" filter="url(#soft)"/>
+    <g transform="translate(616 88) scale(4)">
+      <g fill="#f0803c" clip-path="url(#lid)"><circle cx="21.5" cy="26" r="8.5"/><circle cx="32.5" cy="19.5" r="11.5"/><circle cx="43.5" cy="26.5" r="7.5"/><path d="M21.5 24h22v14h-22z"/></g>
+      <path fill="#f4f4f4" d="M11 31l20 9.5V57l-20-9.5z"/><path fill="#bdbdbd" d="M53 31l-20 9.5V57l20-9.5z"/>
+    </g>
+
+    <g font-size="25">
+      <g transform="translate(1010 58)"><rect width="206" height="68" rx="18" fill="url(#glass)" stroke="#fff" stroke-opacity=".38"/><circle cx="34" cy="34" r="15" fill="#ffd35c" opacity=".28"/><circle cx="34" cy="34" r="8" fill="#ffd35c"/><text x="62" y="43">Home PC</text></g>
+      <g transform="translate(1010 186)"><rect width="206" height="68" rx="18" fill="url(#glass)" stroke="#fff" stroke-opacity=".38"/><circle cx="34" cy="34" r="15" fill="#6ff0bb" opacity=".28"/><circle cx="34" cy="34" r="8" fill="#6ff0bb"/><text x="62" y="43">Laptop</text></g>
+      <g transform="translate(1010 314)"><rect width="206" height="68" rx="18" fill="url(#glass)" stroke="#fff" stroke-opacity=".38"/><circle cx="34" cy="34" r="15" fill="#8cc6ff" opacity=".28"/><circle cx="34" cy="34" r="8" fill="#8cc6ff"/><text x="62" y="43">Office PC</text></g>
+    </g>
+  </g>
+</svg>
