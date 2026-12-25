@@ -105,7 +105,7 @@ fn keep_crashes(file: PathBuf) {
 
 /// Goes straight to its own file, without the log: the panic may come from there.
 fn write_crash(info: &PanicHookInfo) -> io::Result<()> {
-    let path = CRASHES.try_lock().ok().and_then(|p| p.clone()).ok_or(io::ErrorKind::NotFound)?;
+    let path = lock(&CRASHES).clone().ok_or(io::ErrorKind::NotFound)?; // nothing panics while holding it
     let place = info.location().map(ToString::to_string).unwrap_or_default();
     let text = format!("{} panic at {place}: {}\n{}\n", time::OffsetDateTime::now_utc(), panic_text(info.payload()), Backtrace::force_capture());
     private().create(true).append(true).open(path)?.write_all(text.as_bytes())
@@ -154,5 +154,26 @@ mod tests {
         assert!(std::thread::spawn(|| panic!("test of {}", "crashes")).join().is_err());
         let text = fs::read_to_string(dir.join("logs/crashes.log")).unwrap();
         assert!(text.contains("test of crashes") && text.contains("log.rs:"), "{text}");
+    }
+
+    /// Two parts of the program may fail at the same time.
+    #[test]
+    fn keeps_simultaneous_crashes() {
+        let _alone = lock(&ALONE);
+        let dir = rustbox_testutil::dir();
+        let _log = LogFile::open(&dir).unwrap();
+        let start = std::sync::Barrier::new(16);
+        let crash = &|i: usize| {
+            start.wait();
+            if i < 16 {
+                panic!("crash number {i}.");
+            }
+        };
+        std::thread::scope(|s| {
+            let all: Vec<_> = (0..16).map(|i| s.spawn(move || crash(i))).collect();
+            assert!(all.into_iter().all(|t| t.join().is_err()));
+        });
+        let text = fs::read_to_string(dir.join("logs/crashes.log")).unwrap();
+        assert!((0..16).all(|i| text.contains(&format!("crash number {i}."))), "{text}");
     }
 }
