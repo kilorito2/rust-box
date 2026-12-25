@@ -693,6 +693,7 @@ async function start() {
   slim.append(icon("menu"));
   slim.addEventListener("click", () => { root.classList.toggle("slim"); localStorage.setItem("rustbox-sidebar", root.classList.contains("slim") ? "slim" : ""); });
   addEventListener("hashchange", () => {
+    if (location.hash.startsWith("#c=")) return location.reload(); // a new link opened in this same tab
     if (location.hash !== "#files") { search = q.value = ""; } else if (!search) folder = "";
     if (state) draw(true).then(refresh, refresh);
   });
