@@ -1,0 +1,93 @@
+# Decisions
+
+All dated 2026-12-24 or 2026-12-25. Status: accepted, except those marked *superseded*. From 19 on, they date from when it went from a prototype to a program for people.
+
+## Syncing
+
+**1. Three views of each file.** The client compares what is on disk, what the server reports and the *base* (the last thing both ends agreed on). Without the base, "I deleted it here" can't be told apart from "they created it there". The rules are a pure function, `Decide`, with a table of tests.
+
+**2. The server rejects writes based on old versions.** Every upload or deletion says which version it was made on, and that is compared inside the transaction. Device clocks are never used to decide who wins.
+
+**3. Only a tombstone deletes.** A local file is deleted only if the server reports an explicit deletion. If the server doesn't know the path (a new or restored database), the client uploads the file again.
+
+**4. On a conflict, the local copy is renamed.** The first version that reached the server keeps the name. Between deleting and changing, changing wins.
+
+**5. Polling every 2 seconds.** WebSocket and long polling were ruled out as more complex. It's easy to change later.
+
+*(Superseded by 22.)* **6. fsnotify watches the root and the first level on Windows.** Watching a subfolder was found to prevent renaming the one that contains it ("Access denied"). Deeper changes are found by rescanning, within about 2 seconds.
+
+**7. Upper and lower case are the same path**, as on Windows. It keeps two files from overwriting each other when downloaded. On Linux, where `a.txt` and `A.txt` can coexist, both are held back with a warning until one is renamed.
+
+**8. If size and time haven't changed, the hash isn't recomputed.** Before replacing or deleting a file it is checked; if the content wasn't the expected one, it stays as a conflict copy.
+
+## Storage
+
+**9. Content stored by hash.** An object is never overwritten, and duplicates take up space only once. The `Blobs` interface is small so it can move to S3. `Delete` was added with 23 and is used in a single place.
+
+**10. The server's trash is the history.** Deleting adds a version marked as deleted. Purging is optional (23).
+
+**11. The client's state lives in `.rustbox`, inside the synced folder.** Renames stay on the same disk and, if the folder disappears, so does the state: it isn't mistaken for a mass deletion. SQLite locks it so two clients can't use it at once.
+
+## Security
+
+*(Superseded by 20.)* **12. A random token in a file**, created on the first run. It isn't accepted as a parameter because it would be visible in the process list. On Windows, the file is protected by the folder's permissions.
+
+*(Superseded by 24.)* **13. The page is public but carries no data.** It requests the data with the token, which stays in the tab's `sessionStorage`. `demo.ps1` passes it in the `#token=` fragment, which never travels to the server and is removed from the address bar. It may be visible in the browser's command line while opening; that is accepted only for the demo.
+
+**14. Paths validated on both ends, and `os.Root` on the client.** Even if the server were malicious, or there were a link inside the folder, nothing is written outside.
+
+*(Superseded by 19.)* **15. No HTTPS at this stage.** That's why it listens on `127.0.0.1` and warns if that is changed.
+
+## Process
+
+**16. Checks.** Syncing tests written before the code, `go vet`, `staticcheck` and `govulncheck`.
+
+**17. The race detector runs on GitHub Actions.** `go test -race` needs a C compiler, which the development machine doesn't have.
+
+**18. Tests inside `sandbox`.** `t.TempDir()` is avoided because it writes to the Windows temporary folder.
+
+## A program for people
+
+**19. TLS with its own certificate, recognized by its fingerprint.** A normal certificate requires a domain, and a home doesn't have one. The link code carries the fingerprint of the server's key, and the device only talks to whoever holds it: nobody on the network can impersonate it. Asking people to accept a certificate by hand was ruled out.
+
+**20. One key per device.** The link code carries a secret that works once and expires in an hour; it is traded for that device's own key. The server stores only its hash. Unlinking a device doesn't affect the others.
+
+**21. A single program.** The same `.exe` stores the files or connects to another one. The main device also syncs through the API, like any other: that way there is only one path to test.
+
+**22. On Windows, a single recursive watch on the root** (`ReadDirectoryChangesW`) instead of fsnotify. It doesn't prevent renaming folders and sees changes at any depth. Everything is still checked every 30 seconds: notifications only bring the work forward. Other systems still use fsnotify.
+
+**23. Keeping deleted files forever is the default.** Anyone who wants the space chooses a time limit, in plain sight in the wizard. When purging, the content is put on a list and removed only after checking that no version uses it and nobody is uploading it.
+
+**24. The panel lives in the browser, only on this device.** No Electron and no window of its own. It listens on `127.0.0.1`, requires a key in a header (another website can't send it) and rejects names that aren't local. The program opens the panel with a code that works once, so the key never appears in an address.
+
+**25. Folders are entries just like files**, so empty ones can be synced. A folder is only deleted if it's empty.
+
+**26. Moving doesn't transfer again.** The server recognizes the content by its hash, and the receiving device takes it back from its trash.
+
+**27. Its own installer.** The `.exe` copies itself to the user's programs folder and registers itself so it can be uninstalled. It avoids an external tool and doesn't ask for administrator rights. Tests use a separate Windows registry stored in a file.
+
+**28. If the synced folder isn't there, it stops and asks.** Creating it empty would look like everything had been deleted.
+
+**29. Serious failures are kept in `crashes.log`.** A program without a console would lose them. That's how a stress test found an unexpected exit when changing settings during startup.
+
+**30. No automatic updates.** Downloading and running code by itself is only reasonable with a digital signature. It waits until there is a certificate.
+
+**31. Three direct dependencies besides `golang.org/x/sys`:** SQLite in pure Go (it needs no C), fsnotify and the tray icon. `go-winres` is only used when building.
+
+**32. The firewall is fixed from the panel.** If someone chooses "Cancel" when Windows asks about the network, a blocking rule is left behind and Windows never asks again. The program detects it by reading the rules and offers a button, which opens the program itself as administrator only to change its own rule. Nothing is touched without that click.
+
+**33. Three themes with the same HTML.** Light, dark and glass only change CSS variables. The choice is made in the sidebar or in Settings, is stored in the browser and is applied before drawing so nothing flashes. The fonts are the ones Windows already has: nothing is downloaded from the internet. Glass turns opaque if transparency is turned off in Windows.
+
+**34. The chart shows changes per day and device.** The server counts them in `/api/v1/history`, over the last 200,000 changes at most. Deletions go down, on the same scale. With a main device on an older version, the panel works the same but without the chart.
+
+**35. A beta first, 0.9.0.** It still has to be seen on real networks, and a 1.0 would promise more than what was tested. MIT license.
+
+**36. The program is called Rust Box.** It was renamed everywhere, including folders, codes and headers, because nobody was using it yet. The logo is an open box with a cloud inside; next to the clock, the color of the cloud tells how things are going, and on an error the whole box turns red so it doesn't depend on a single detail.
+
+**37. Everything in English**, from the interface to the names on disk, because it's published for anyone. It was done before the first release, so there is nothing to migrate.
+
+**38. No self-signed certificate.** Windows treats it the same as no signature at all, and it would suggest a guarantee that isn't there. The release workflow is ready for SignPath, which signs open source projects for free, and does nothing until the account exists.
+
+**39. Uninstalling moves the running program to the temporary folder.** Windows can't delete a program while it runs. It used to leave a hidden command waiting to delete it, which is exactly what malware does and what antivirus engines look for. What's left behind is deleted by the next installation.
+
+**40. Windows builds keep their debug symbols.** They add a few megabytes, and in exchange the program is less opaque to antivirus engines and crash reports are readable.

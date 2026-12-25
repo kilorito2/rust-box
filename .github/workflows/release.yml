@@ -1,0 +1,69 @@
+# Pushing a tag like v1.2.3 builds the programs and leaves a draft release. It is
+# made public by hand, after reviewing it.
+name: Release
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - run: go test ./...
+      - name: Build
+        shell: pwsh
+        run: ./scripts/build.ps1 -Version $env:GITHUB_REF_NAME.TrimStart('v')
+
+      # Signing only runs once the project has a SignPath account set up; without
+      # it, the release is published unsigned. See "Code signing policy" in the README.
+      - name: Upload for signing
+        id: unsigned
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: unsigned
+          path: dist/*.exe
+          if-no-files-found: error
+      - name: Sign
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: rust-box
+          signing-policy-slug: release-signing
+          github-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed
+      - name: Use the signed programs
+        if: vars.SIGNPATH_ORGANIZATION_ID != ''
+        shell: pwsh
+        run: |
+          foreach ($name in 'RustBox.exe', 'RustBox-arm64.exe') {
+              $state = (Get-AuthenticodeSignature "signed/$name").Status
+              if ($state -ne 'Valid') { throw "${name}: the signature is $state" }
+              Copy-Item "signed/$name" dist/ -Force
+          }
+          ./scripts/checksums.ps1
+
+      - name: End to end
+        shell: pwsh
+        run: ./scripts/e2e.ps1 -Exe dist/RustBox.exe
+      - name: Draft
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 0.x versions are beta: GitHub marks them as pre-release.
+          $beta = $env:GITHUB_REF_NAME.StartsWith('v0.') ? @('--prerelease') : @()
+          gh release create $env:GITHUB_REF_NAME --draft @beta --title "Rust Box $env:GITHUB_REF_NAME" --notes-file .github/NOTES.md (Get-ChildItem dist -File).FullName

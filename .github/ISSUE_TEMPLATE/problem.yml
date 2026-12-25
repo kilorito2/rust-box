@@ -1,0 +1,29 @@
+name: Something isn't working
+description: Tell us what happened so it can be fixed.
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What did you do, and what happened?
+      description: If the screen showed a message, copy it exactly.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Rust Box version
+      description: It's at the top of Settings.
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Windows version on each device
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (optional)
+      description: In Settings, See the logs. They include the names of your files and this is public, so delete anything you don't want to show.
+      render: text

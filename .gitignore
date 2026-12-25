@@ -1,0 +1,23 @@
+# Test and runtime data
+/sandbox/
+/data/
+/bin/
+/dist/
+*.syso
+.rustbox/
+
+# Databases
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite*
+
+# Tokens and secrets
+token
+*.token
+.env
+.env.*
+
+*.exe
+*.log
