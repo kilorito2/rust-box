@@ -7,13 +7,28 @@ publish = false
 
 [dependencies]
 anyhow = "1.0.105"
+bytes = "1"
 cap-std = "4.0.3"
+data-encoding = "2.11.1"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["full"] }
 notify = "9.0.1"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+rustbox-api = { path = "../api" }
+rustbox-link = { path = "../link" }
+rustbox-lock = { path = "../lock" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
 thiserror = "2.0.24"
+time = { version = "0.3.55", features = ["serde", "formatting", "parsing", "local-offset"] }
 tokio = { version = "1.55.0", features = ["full"] }
 tokio-util = { version = "0.7.20", features = ["full"] }
 tracing = "0.1.45"
+
+[dev-dependencies]
+rustbox-host = { path = "../host" }
+rustbox-testutil = { path = "../testutil" }
 
 [lints]
 workspace = true

@@ -38,11 +38,11 @@ mod tests {
 
     #[test]
     fn only_one_at_a_time() {
-        let file = std::env::temp_dir().join(format!("rustbox-lock-{}", std::process::id()));
+        let dir = rustbox_testutil::dir();
+        let file = dir.join("x.lock");
         let first = acquire(&file).unwrap();
         assert!(matches!(acquire(&file), Err(Error::Held)));
         drop(first);
         drop(acquire(&file).unwrap());
-        std::fs::remove_file(file).unwrap();
     }
 }

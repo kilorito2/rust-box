@@ -7,8 +7,14 @@ publish = false
 
 [dependencies]
 anyhow = "1.0.105"
+data-encoding = "2.11.1"
+rand = "0.10.5"
+sha2 = "0.11.3"
 thiserror = "2.0.24"
 tracing = "0.1.45"
+
+[dev-dependencies]
+rustbox-testutil = { path = "../testutil" }
 
 [lints]
 workspace = true

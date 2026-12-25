@@ -7,10 +7,24 @@ publish = false
 
 [dependencies]
 anyhow = "1.0.105"
+hyper = { version = "1.13.1", features = ["full"] }
+hyper-util = { version = "0.1.22", features = ["full"] }
 rcgen = "0.14.12"
+rustbox-api = { path = "../api" }
+rustbox-link = { path = "../link" }
+rustbox-lock = { path = "../lock" }
+rustbox-meta = { path = "../meta" }
+rustbox-server = { path = "../server" }
+rustbox-storage = { path = "../storage" }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 thiserror = "2.0.24"
+time = "0.3.55"
 tokio = { version = "1.55.0", features = ["full"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
 tracing = "0.1.45"
+
+[dev-dependencies]
+rustbox-testutil = { path = "../testutil" }
 
 [lints]
 workspace = true

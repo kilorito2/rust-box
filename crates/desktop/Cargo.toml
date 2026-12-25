@@ -7,7 +7,11 @@ publish = false
 
 [dependencies]
 anyhow = "1.0.105"
+rustbox-logo = { path = "../logo" }
 tray-icon = "0.29.0"
+
+[dev-dependencies]
+rustbox-testutil = { path = "../testutil" }
 
 [lints]
 workspace = true

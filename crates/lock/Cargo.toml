@@ -9,5 +9,8 @@ publish = false
 fs4 = "1.1.1"
 thiserror = "2.0.24"
 
+[dev-dependencies]
+rustbox-testutil = { path = "../testutil" }
+
 [lints]
 workspace = true

@@ -163,3 +163,26 @@ pub struct ErrorDetail {
     pub code: String,
     pub message: String,
 }
+
+/// Writes the parameters of an address, `a=1&b=2`.
+pub fn query<'a>(pairs: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    form_urlencoded::Serializer::new(String::new()).extend_pairs(pairs).finish()
+}
+
+/// Reads one of the parameters of an address; empty if it's missing.
+pub fn param(query: Option<&str>, name: &str) -> String {
+    form_urlencoded::parse(query.unwrap_or_default().as_bytes()).find(|(k, _)| k == name).map(|(_, v)| v.into_owned()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses() {
+        let q = query([("path", "año/a&b=c +%.txt"), ("version", "3")]);
+        assert!(q.is_ascii() && !q.contains(' '));
+        assert_eq!((param(Some(&q), "path").as_str(), param(Some(&q), "version").as_str(), param(Some(&q), "x").as_str()), ("año/a&b=c +%.txt", "3", ""));
+        assert_eq!(param(None, "path"), "");
+    }
+}

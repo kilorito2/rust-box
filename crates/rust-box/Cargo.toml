@@ -1,0 +1,23 @@
+[package]
+name = "rust-box"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "RustBox"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+rustbox-app = { path = "../app" }
+rustbox-desktop = { path = "../desktop" }
+rustbox-flags = { path = "../flags" }
+rustbox-lock = { path = "../lock" }
+rustbox-syncer = { path = "../syncer" }
+tracing = "0.1.45"
+tracing-subscriber = "0.3"
+
+[lints]
+workspace = true

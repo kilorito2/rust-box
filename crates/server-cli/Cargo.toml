@@ -1,0 +1,18 @@
+[package]
+name = "rust-box-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+rustbox-flags = { path = "../flags" }
+rustbox-host = { path = "../host" }
+rustbox-link = { path = "../link" }
+tokio = { version = "1.55.0", features = ["full"] }
+tracing = "0.1.45"
+tracing-subscriber = "0.3"
+
+[lints]
+workspace = true

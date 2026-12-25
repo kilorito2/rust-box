@@ -7,9 +7,27 @@ publish = false
 
 [dependencies]
 anyhow = "1.0.105"
+bytes = "1"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["full"] }
+hyper-util = { version = "0.1.22", features = ["full"] }
+rand = "0.10.5"
+rustbox-api = { path = "../api" }
+rustbox-host = { path = "../host" }
+rustbox-link = { path = "../link" }
+rustbox-lock = { path = "../lock" }
+rustbox-meta = { path = "../meta" }
+rustbox-syncer = { path = "../syncer" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+subtle = "2.6.1"
 thiserror = "2.0.24"
+time = "0.3.55"
 tokio = { version = "1.55.0", features = ["full"] }
 tracing = "0.1.45"
+
+[dev-dependencies]
+rustbox-testutil = { path = "../testutil" }
 
 [lints]
 workspace = true
