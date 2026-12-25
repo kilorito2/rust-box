@@ -15,6 +15,7 @@ $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 Push-Location (Split-Path $PSScriptRoot)
 $saved = $env:CARGO_ENCODED_RUSTFLAGS
+$savedC = $env:CFLAGS_x86_64_pc_windows_msvc
 try {
     New-Item -ItemType Directory -Force dist | Out-Null
     Get-ChildItem dist -File | Where-Object Name -match '^(RustBox.*\.exe|rust-box-.*|SHA256SUMS\.txt|LICENSES\.txt)$' | Remove-Item
@@ -23,6 +24,7 @@ try {
     $cargo = $env:CARGO_HOME ? $env:CARGO_HOME : (Join-Path $HOME '.cargo')
     $flags = @('-C', 'target-feature=+crt-static', "--remap-path-prefix=$cargo=cargo", "--remap-path-prefix=$PWD=rust-box")
     $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]0x1f
+    $env:CFLAGS_x86_64_pc_windows_msvc = "/d1trimfile:$cargo\" # the same for the C code of the encryption
 
     if ($IsWindows) {
         $targets = @{ 'x86_64-pc-windows-msvc' = 'RustBox.exe' }
@@ -43,5 +45,6 @@ try {
     Get-ChildItem dist -File | Format-Table Name, @{ n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } }
 } finally {
     $env:CARGO_ENCODED_RUSTFLAGS = $saved
+    $env:CFLAGS_x86_64_pc_windows_msvc = $savedC
     Pop-Location
 }
