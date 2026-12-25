@@ -292,6 +292,37 @@ fn folder_deleted_is_not_a_mass_deletion() {
     a.wait("is downloaded again", || a.has("important.txt", "x"));
 }
 
+/// Windows was reinstalled: the main copy is there, but its key isn't readable anymore.
+#[test]
+fn recovers_the_main_copy_with_its_key() {
+    let _alone = lock(&SERVERS);
+    let mut a = Machine::new();
+    a.refuse("/api/recovery-key", Value::Null, "stores the files");
+    a.setup_host();
+    a.write("note.txt", "one");
+    a.server("uploads", files(1));
+    let key = a.post("/api/recovery-key", Value::Null)["key"].as_str().unwrap().to_owned();
+    let s = a.state();
+    assert!(s["host"]["storedBytes"].as_u64() > Some(0) && s["host"]["isKeySaved"] == false && s["host"]["needsKey"] == false, "{s}");
+    a.post("/api/settings", json!({ "keySaved": true }));
+    assert!(a.state()["host"]["isKeySaved"] == true);
+    let data = PathBuf::from(s["host"]["dataDir"].as_str().unwrap());
+    a.stop();
+    fs::write(data.join("store.key"), "dpapi:AAAA").unwrap();
+    a.start();
+    a.wait("asks for the key", || a.state()["host"]["needsKey"] == true);
+    a.refuse("/api/recover", json!({ "code": "RUSTKEY1" }), "recovery key isn't valid");
+    let other = "RUSTKEY1-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAG-M2D2"; // 32 zeros
+    a.refuse("/api/recover", json!({ "code": other }), "doesn't open this store");
+    assert_eq!(fs::read_to_string(data.join("store.key")).unwrap(), "dpapi:AAAA");
+    a.post("/api/recover", json!({ "code": key }));
+    a.wait("opens it again", || a.state()["host"]["needsKey"] == false && a.state()["server"]["fileCount"] == 1);
+    fs::remove_file(a.dir.join("note.txt")).unwrap();
+    a.server("the deletion arrives", files(0));
+    a.post("/api/restore", json!({ "path": "note.txt", "version": 1 }));
+    a.wait("the history can be read", || a.has("note.txt", "one"));
+}
+
 #[test]
 fn panel_is_private() {
     let mut a = Machine::new();

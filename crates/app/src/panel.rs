@@ -44,13 +44,15 @@ const USED: &str = "That link was already used. Open the panel from the program'
 type Body = UnsyncBoxBody<Bytes, hyper::Error>;
 
 const GETS: [&str; 5] = ["/api/state", "/api/files", "/api/versions", "/api/trash", "/api/history"];
-const POSTS: [&str; 16] = [
+const POSTS: [&str; 18] = [
     "/api/setup",
     "/api/pick-folder",
     "/api/restore",
     "/api/download",
     "/api/trash/empty",
     "/api/invite",
+    "/api/recovery-key",
+    "/api/recover",
     "/api/devices/remove",
     "/api/settings",
     "/api/pause",
@@ -132,6 +134,8 @@ struct Input {
     #[serde(rename = "publichost")]
     public_host: Option<String>,
     autostart: Option<bool>,
+    #[serde(rename = "keysaved")]
+    key_saved: Option<bool>,
     paused: bool,
     what: String,
 }
@@ -298,7 +302,7 @@ impl Panel {
             "/api/setup" => {
                 let i = input?;
                 if i.role == "host" {
-                    core.setup_host(i.dir, i.data_dir, i.name, i.keep_days.unwrap_or(0)).await?;
+                    core.setup_host(i.dir, i.data_dir, i.name, i.keep_days.unwrap_or(0), i.code).await?;
                 } else {
                     core.setup_member(i.dir, i.code, i.name).await?;
                 }
@@ -327,10 +331,12 @@ impl Panel {
                 return Ok(json!({ "freedBytes": core.empty_trash(i.path).await? }));
             }
             "/api/invite" => return Ok(json!({ "code": core.invite().await?, "minutes": rustbox_host::INVITE_TTL.as_secs() / 60 })),
+            "/api/recovery-key" => return Ok(json!({ "key": core.recovery_key().await? })),
+            "/api/recover" => core.recover(input?.code).await?,
             "/api/devices/remove" => core.remove_device(input?.id).await?,
             "/api/settings" => {
                 let i = input?;
-                core.apply(Settings { keep_days: i.keep_days, lan: i.lan, public_host: i.public_host, autostart: i.autostart }).await?;
+                core.apply(Settings { keep_days: i.keep_days, lan: i.lan, public_host: i.public_host, autostart: i.autostart, key_saved: i.key_saved }).await?;
             }
             "/api/pause" => {
                 let on = input?.paused;

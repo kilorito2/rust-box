@@ -242,6 +242,11 @@ impl Index {
         Ok(())
     }
 
+    /// What the packs take up on the disk.
+    pub fn stored(&self) -> Result<u64> {
+        Ok(self.db.prepare_cached("SELECT COALESCE(SUM(size), 0) FROM packs")?.query_row([], |r| r.get(0))?)
+    }
+
     pub fn has_pack(&self, name: &str) -> Result<bool> {
         Ok(self.db.query_row("SELECT EXISTS (SELECT 1 FROM packs WHERE name=?)", [name], |r| r.get(0))?)
     }

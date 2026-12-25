@@ -61,6 +61,11 @@ struct HostState {
     free_bytes: i64,
     /// The firewall keeps the other devices out.
     is_blocked: bool,
+    /// What the main copy takes up. `None` if it isn't open.
+    stored_bytes: Option<u64>,
+    /// The history can't be opened without its recovery key.
+    needs_key: bool,
+    is_key_saved: bool,
 }
 
 /// The wizard's initial values.
@@ -95,6 +100,9 @@ impl Core {
                 .and_then(|free| free(PathBuf::from(&cfg.data_dir)).ok())
                 .map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX)),
             is_blocked: cfg.lan && self.is_blocked(),
+            stored_bytes: run.and_then(Running::stored),
+            needs_key: run.is_some_and(|r| lock(&r.now).trouble.as_ref().is_some_and(|t| t.needs_key)),
+            is_key_saved: cfg.key_saved,
             data_dir: cfg.data_dir,
             port: cfg.port,
             lan: cfg.lan,

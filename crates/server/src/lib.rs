@@ -349,6 +349,11 @@ impl Server {
         Hold { server: self, sha: sha.to_owned() }
     }
 
+    /// What the stored contents take up on the disk. It blocks.
+    pub fn stored(&self) -> anyhow::Result<u64> {
+        Ok(self.disk.stored()?)
+    }
+
     /// Removes the contents no version uses, after emptying the trash or expiring the
     /// history. Returns how much space it freed. It blocks.
     pub fn collect(&self) -> anyhow::Result<u64> {

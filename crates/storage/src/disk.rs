@@ -104,6 +104,12 @@ impl Disk {
         }
     }
 
+    /// What all the contents take up on the disk, without what older versions stored and
+    /// hasn't been converted yet.
+    pub fn stored(&self) -> Result<u64> {
+        self.store.index().stored()
+    }
+
     /// Forgets a content; it doesn't fail if missing. Only the cleanup uses it, after
     /// confirming that no version needs it. The space is freed by [`Disk::tidy`].
     pub fn delete(&self, sha: &str) -> Result<()> {

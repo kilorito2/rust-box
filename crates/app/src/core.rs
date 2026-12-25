@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use std::{fs, io};
 
 use anyhow::{Context, anyhow, bail};
-use rustbox_host::Host;
+use rustbox_host::{Host, NeedsRecovery};
 use rustbox_link::{Changed, Client, Paired};
 use rustbox_syncer::{Error as SyncError, Handle, Phase, Syncer};
 use serde_json::Value;
@@ -78,19 +78,21 @@ pub struct Now {
 pub struct Trouble {
     pub phase: Phase,
     pub folder_missing: bool,
+    /// The stored history can't be opened without its recovery key.
+    pub needs_key: bool,
     pub text: String,
 }
 
 impl Trouble {
     fn new(text: String) -> Trouble {
-        Trouble { phase: Phase::Error, folder_missing: false, text }
+        Trouble { phase: Phase::Error, folder_missing: false, needs_key: false, text }
     }
 }
 
 impl From<&SyncError> for Trouble {
     fn from(err: &SyncError) -> Trouble {
         let phase = if matches!(err, SyncError::Unlinked) { Phase::Unlinked } else { Phase::Error };
-        Trouble { phase, folder_missing: matches!(err, SyncError::FolderMissing), text: err.to_string() }
+        Trouble { phase, folder_missing: matches!(err, SyncError::FolderMissing), needs_key: false, text: err.to_string() }
     }
 }
 
@@ -108,6 +110,12 @@ impl Running {
         }
     }
 
+    /// What the main copy takes up, if this device has it and it's open. It blocks.
+    pub fn stored(&self) -> Option<u64> {
+        let server = self.host.try_read().ok()?.as_ref()?.server.clone();
+        server.stored().ok()
+    }
+
     fn set_sync(&self, sync: Option<Handle>, err: Option<&SyncError>) {
         let mut now = lock(&self.now);
         now.sync = sync;
@@ -122,6 +130,7 @@ pub struct Settings {
     pub lan: Option<bool>,
     pub public_host: Option<String>,
     pub autostart: Option<bool>,
+    pub key_saved: Option<bool>,
 }
 
 impl Core {
@@ -259,7 +268,9 @@ impl Core {
                 Err(err) => {
                     let text = format!("{err:#}");
                     error!(err = text, "the server doesn't start");
-                    lock(&run.now).trouble = Some(Trouble::new(format!("couldn't open the store at {}: {text}", cfg.data_dir)));
+                    let mut trouble = Trouble::new(format!("couldn't open the store at {}: {text}", cfg.data_dir));
+                    trouble.needs_key = err.is::<NeedsRecovery>();
+                    lock(&run.now).trouble = Some(trouble);
                     run.rest(RETRY_EVERY, false).await;
                     continue;
                 }
@@ -378,13 +389,16 @@ impl Core {
     }
 
     /// Sets this device up to store everyone's files.
-    pub async fn setup_host(self: Arc<Self>, dir: String, data_dir: String, name: String, keep_days: i64) -> anyhow::Result<()> {
+    pub async fn setup_host(self: Arc<Self>, dir: String, data_dir: String, name: String, keep_days: i64, key: String) -> anyhow::Result<()> {
         let _turn = self.setup.lock().await;
         if self.config().role != Role::Unset {
             bail!(ALREADY_SET);
         }
         let (core, wanted) = (self.clone(), name.clone());
         let (dir, data_dir) = blocking(move || core.prepare_host(&dir, &data_dir, &wanted)).await?;
+        if !key.trim().is_empty() {
+            Host::recover(&data_dir, key.parse()?).await?;
+        }
         let host = Host::open(&data_dir).await.map_err(|e| anyhow!("couldn't prepare the store: {e:#}"))?;
         let registered = guard(register(&host, name)).await;
         release("server", host.close()).await;
@@ -507,6 +521,7 @@ impl Core {
             core.update(|c| {
                 c.keep_days = s.keep_days.unwrap_or(c.keep_days);
                 c.lan = s.lan.unwrap_or(c.lan);
+                c.key_saved = s.key_saved.unwrap_or(c.key_saved);
                 if let Some(host) = s.public_host {
                     c.public_host = host;
                 }
@@ -530,6 +545,25 @@ impl Core {
             }
         }
         bail!("that is done from the device that stores the files")
+    }
+
+    /// What to write down to be able to open the history on another computer.
+    pub async fn recovery_key(&self) -> anyhow::Result<String> {
+        Ok(self.need_host().await?.1.recovery_key())
+    }
+
+    /// Opens the history again with its recovery key, if this computer can't on its own.
+    pub async fn recover(self: Arc<Self>, key: String) -> anyhow::Result<()> {
+        let _turn = self.setup.lock().await;
+        let key = key.parse()?;
+        let cfg = self.config();
+        if cfg.role != Role::Host {
+            bail!("that is done from the device that stores the files");
+        }
+        self.stop().await;
+        let recovered = Host::recover(Path::new(&cfg.data_dir), key).await;
+        self.start();
+        recovered
     }
 
     /// Generates a code to link another device.

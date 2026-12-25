@@ -46,6 +46,9 @@ pub struct Config {
     /// Accepts other devices.
     #[serde(skip_serializing_if = "is_default")]
     pub lan: bool,
+    /// The person said they wrote down the recovery key.
+    #[serde(rename(serialize = "keySaved", deserialize = "keysaved"), skip_serializing_if = "is_default")]
+    pub key_saved: bool,
     /// Extra address for the codes.
     #[serde(rename(serialize = "publicHost", deserialize = "publichost"), skip_serializing_if = "String::is_empty")]
     pub public_host: String,
@@ -274,6 +277,7 @@ mod tests {
             data_dir: r"D:\data".into(),
             port: 47600,
             lan: true,
+            key_saved: false,
             public_host: "a:1".into(),
         };
         assert_eq!(host.unwrap(), want);

@@ -106,6 +106,30 @@ function confirmBox(title, text, yes, fn, danger = true) {
   dialog.showModal();
 }
 
+// The recovery key, to write it down. It's only shown when asked for.
+async function showKey() {
+  const { key } = await post("/api/recovery-key");
+  const box = h("textarea", { readOnly: true, value: key, "aria-label": "Recovery key" });
+  dialog.replaceChildren(h("h2", {}, "Recovery key"),
+    h("p", {}, "Earlier versions and deleted files are stored encrypted, and this computer opens them on its own. If Windows is reinstalled or you move the main copy to another computer, only this key can open them."),
+    h("div", { class: "code" }, box),
+    h("p", { class: "hint" }, "Print it or keep it in a password manager, not only on this computer. Nobody can recover it for you, and anyone who has it can read the main copy."),
+    h("div", { class: "actions" }, button("Copy the key", async () => { await navigator.clipboard.writeText(key); notice("Key copied."); }),
+      button("I saved it", async () => { await post("/api/settings", { keySaved: true }); dialog.close(); notice("Setting saved."); await refresh(); }, "main")));
+  dialog.showModal();
+}
+
+let typedKey = ""; // survives a redraw
+function lockedStore() {
+  const key = h("textarea", { id: "recovery", value: typedKey, spellcheck: false, autocomplete: "off", oninput: () => { typedKey = key.value; } });
+  return h("section", { class: "warning" },
+    h("h2", {}, "The recovery key is needed"),
+    h("p", {}, "This computer can't open the main copy, which is encrypted. It happens after reinstalling Windows or copying the folder from another computer. The files in your folder are still there and work as usual."),
+    h("label", { htmlFor: "recovery" }, "Recovery key"), key,
+    h("div", { class: "actions" }, button("Open the main copy", async () => { await post("/api/recover", { code: key.value }); typedKey = ""; notice("The main copy is open again."); await refresh(); }, "main")),
+    h("p", { class: "soft small" }, "If you don't have it, disconnect this device in Settings and set it up again, choosing another place for the main copy. Your current files are kept, but not the earlier versions or the trash."));
+}
+
 const open = (what, path = "") => post("/api/open", { what, path });
 const download = async (path, version = 0) => { location.href = (await post("/api/download", { path, version })).url; };
 
@@ -154,7 +178,7 @@ function setupView() {
     submit.textContent = isHost ? "Getting ready…" : "Connecting…";
     failure.replaceChildren();
     try {
-      await post("/api/setup", { role: wizard, dir: v("dir"), name: v("name").trim(), dataDir: v("data"), code: v("code"), keepDays: Number(v("keep")) });
+      await post("/api/setup", { role: wizard, dir: v("dir"), name: v("name").trim(), dataDir: v("data"), code: v(isHost ? "key" : "code"), keepDays: Number(v("keep")) });
       wizard = "";
       location.hash = "#home";
       await refresh();
@@ -176,7 +200,10 @@ function setupView() {
     isHost && [h("label", { htmlFor: "keep" }, "Keep deleted files and earlier versions"), keepSelect("keep", 0),
       h("p", { class: "hint" }, "After that time they are removed automatically to free up space. You can change this later."),
       h("details", {}, h("summary", {}, "Advanced options"),
-        folderField("data", "Where to store the main copy", s.dataDir, "It takes the size of your files plus their earlier versions. Choose another disk if this one is short on space."))],
+        folderField("data", "Where to store the main copy", s.dataDir, "It usually takes a bit less than your files, plus what changes in each version. Choose another disk if this one is short on space."),
+        h("label", { htmlFor: "key" }, "Recovery key"),
+        h("textarea", { id: "key", spellcheck: false, autocomplete: "off" }),
+        h("p", { class: "hint" }, "Only if you chose a main copy that already exists and comes from another computer."))],
     h("div", { class: "actions" }, h("button", { class: "main" }, isHost ? "Start" : "Connect"),
       h("button", { type: "button", onclick: () => { wizard = ""; draw(true); } }, "Back")),
     failure,
@@ -226,6 +253,11 @@ function homeView() {
       h("h2", {}, plural(sync.problems.length, "file not synced", "files not synced")),
       h("ul", { class: "plain-list" }, sync.problems.slice(0, 20).map((p) => h("li", {}, h("strong", {}, p.path), ": " + p.reason))),
       h("p", { class: "soft small" }, "It will be retried automatically.")),
+    host && host.needsKey && lockedStore(),
+    host && host.storedBytes > 0 && !host.isKeySaved && h("section", { class: "tip" },
+      h("h2", {}, "Save your recovery key"),
+      h("p", {}, "The main copy is encrypted. Keep its key somewhere safe, in case you ever have to reinstall Windows."),
+      h("div", { class: "actions" }, button("See the key", showKey))),
     host && host.freeBytes >= 0 && host.freeBytes < 5 * 1024 ** 3 && h("section", { class: "warning" },
       h("h2", {}, "Running out of space"),
       h("p", {}, `The disk that stores the files has ${size(host.freeBytes)} free. Empty the trash, or go to Settings and keep versions for less time.`)),
@@ -514,7 +546,9 @@ function settingsView() {
     h("label", { htmlFor: "keep" }, host ? "Keep deleted files and earlier versions" : "Keep in this device's trash"), keep,
     h("h2", {}, "This device"),
     h("p", {}, "Synced folder: ", h("strong", {}, state.dir),
-      host && [h("br"), "Main copy: ", h("strong", {}, host.dataDir), host.freeBytes >= 0 && ` (${size(host.freeBytes)} free on the disk)`]),
+      host && [h("br"), "Main copy: ", h("strong", {}, host.dataDir), host.storedBytes !== null && `, ${size(host.storedBytes)}`, host.freeBytes >= 0 && ` (${size(host.freeBytes)} free on the disk)`]),
+    host && [h("p", { class: "hint" }, "The main copy is compressed and encrypted, and what repeats is stored only once. The files in your synced folder stay as they are, so that any program can open them: to protect those too, turn on device encryption in Windows."),
+      host.storedBytes !== null && h("div", { class: "actions" }, button("See the recovery key", showKey))],
     host && [h("h2", {}, "Connection"),
       h("label", { class: "check" }, h("input", { type: "checkbox", checked: host.lan, onchange: (ev) => save(() => ({ lan: ev.target.checked }), ev.target.checked ? "Other devices can connect now." : "This device stopped accepting connections.")() }), "Allow other devices to connect"),
       h("details", { open: host.publicHost !== "" }, h("summary", {}, "Connect from outside home"),
@@ -621,6 +655,7 @@ async function refresh() {
     // losing the chart details the person is looking at.
     delete state.sync.lastOk;
     if (state.host?.freeBytes > 0) state.host.freeBytes = Math.floor(state.host.freeBytes / 2 ** 27) * 2 ** 27;
+    if (state.host?.storedBytes > 0) state.host.storedBytes = Math.ceil(state.host.storedBytes / 2 ** 20) * 2 ** 20;
     for (const d of state.server?.devices ?? []) if (d.isConnected || d.name === state.device) d.lastSeen = "";
     await loadHistory();
     if (state.role) drawSide();
