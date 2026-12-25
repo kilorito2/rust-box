@@ -1,0 +1,165 @@
+//! The HTTP contract shared by the server and the client.
+
+mod invite;
+mod path;
+
+pub use invite::{BadInvite, Fingerprint, Invite, valid_host};
+pub use path::{BadPath, META_DIR, key, valid_client_name, valid_sha256, validate_path};
+
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+
+/// API routes. All except [`route::PAIR`] require `Authorization: Bearer <key>`.
+pub mod route {
+    /// POST: trades an invitation for the device key.
+    pub const PAIR: &str = "/api/v1/pair";
+    /// GET, PUT, DELETE with `?path=`.
+    pub const CONTENT: &str = "/api/v1/files/content";
+    /// POST `?path=&version=`: goes back to an earlier version.
+    pub const RESTORE: &str = "/api/v1/files/restore";
+    /// GET `?path=`: history of one file.
+    pub const VERSIONS: &str = "/api/v1/files/versions";
+    /// GET `?folder=` or `?q=`: folder contents or search.
+    pub const FILES: &str = "/api/v1/files";
+    /// GET: deleted files that can be recovered.
+    pub const TRASH: &str = "/api/v1/trash";
+    /// GET `?since=`: changes, deletions included.
+    pub const CHANGES: &str = "/api/v1/changes";
+    /// GET: totals, devices and activity.
+    pub const STATUS: &str = "/api/v1/status";
+    /// GET `?days=&offset=`: changes per day and device.
+    pub const HISTORY: &str = "/api/v1/history";
+}
+
+/// Custom headers.
+pub mod header {
+    /// Hash of the content, in hexadecimal.
+    pub const SHA256: &str = "x-rustbox-sha256";
+    /// Version of the file being served.
+    pub const VERSION: &str = "x-rustbox-version";
+    /// Original modification time, in Unix milliseconds.
+    pub const MTIME: &str = "x-rustbox-mtime";
+}
+
+/// Error codes the client tells apart.
+pub mod code {
+    pub const INVALID_REQUEST: &str = "INVALID_REQUEST";
+    pub const UNAUTHORIZED: &str = "UNAUTHORIZED";
+    pub const NOT_FOUND: &str = "NOT_FOUND";
+    pub const VERSION_CONFLICT: &str = "VERSION_CONFLICT";
+    pub const PATH_COLLISION: &str = "PATH_COLLISION";
+    pub const HASH_MISMATCH: &str = "HASH_MISMATCH";
+    pub const CONTENT_MISSING: &str = "CONTENT_MISSING";
+    pub const BAD_INVITE: &str = "BAD_INVITE";
+    pub const NO_SPACE: &str = "NO_SPACE";
+    pub const INTERNAL: &str = "INTERNAL";
+}
+
+/// The state of a path. A deletion is kept as a tombstone (`deleted`) so the other
+/// devices find out about it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Entry {
+    pub path: String,
+    pub is_dir: bool,
+    pub size: i64,
+    /// Empty for folders.
+    pub sha256: String,
+    pub version: i64,
+    pub seq: i64,
+    #[serde(rename = "isDeleted")]
+    pub deleted: bool,
+    pub client: String,
+    /// When it reached the server.
+    #[serde(with = "time::serde::rfc3339")]
+    pub modified_at: OffsetDateTime,
+    /// File time on the source device; 0 = unknown.
+    #[serde(rename = "mtimeMs")]
+    pub mtime: i64,
+}
+
+/// A list of entries. `more` means there are more than fit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileList {
+    pub files: Vec<Entry>,
+    #[serde(rename = "hasMore")]
+    pub more: bool,
+}
+
+/// A page of changes ordered by `seq`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Changes {
+    pub server_id: String,
+    pub latest_seq: i64,
+    pub changes: Vec<Entry>,
+    pub has_more: bool,
+}
+
+/// A linked device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Device {
+    pub id: i64,
+    pub name: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub last_seen: OffsetDateTime,
+    #[serde(rename = "isConnected")]
+    pub connected: bool,
+}
+
+/// What one device did in one day.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryRow {
+    /// Days since 1970 in the asker's local time.
+    pub day: i64,
+    pub client: String,
+    pub changed: i64,
+    pub deleted: i64,
+}
+
+/// The changes of the last few days. Days without changes are left out.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct History {
+    pub rows: Vec<HistoryRow>,
+}
+
+/// Sums up the state of the server.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    pub file_count: i64,
+    pub total_bytes: i64,
+    pub devices: Vec<Device>,
+    pub activity: Vec<Entry>,
+}
+
+/// Trades in an invitation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PairRequest {
+    pub secret: String,
+    pub name: String,
+}
+
+/// Delivers the device key. `name` may differ from the requested one if another
+/// device already had it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PairResponse {
+    pub name: String,
+    pub token: String,
+}
+
+/// The one shape of every error response.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ErrorBody {
+    pub error: ErrorDetail,
+}
+
+/// A code for programs and a message for people.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ErrorDetail {
+    pub code: String,
+    pub message: String,
+}

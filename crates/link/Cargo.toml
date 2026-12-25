@@ -1,0 +1,20 @@
+[package]
+name = "rustbox-link"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["full"] }
+hyper-util = { version = "0.1.22", features = ["full"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", features = ["full"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+tracing = "0.1.45"
+
+[lints]
+workspace = true

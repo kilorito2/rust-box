@@ -1,0 +1,19 @@
+[package]
+name = "rustbox-syncer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+cap-std = "4.0.3"
+notify = "9.0.1"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+thiserror = "2.0.24"
+tokio = { version = "1.55.0", features = ["full"] }
+tokio-util = { version = "0.7.20", features = ["full"] }
+tracing = "0.1.45"
+
+[lints]
+workspace = true

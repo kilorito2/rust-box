@@ -1,0 +1,13 @@
+[package]
+name = "rustbox-lock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+fs4 = "1.1.1"
+thiserror = "2.0.24"
+
+[lints]
+workspace = true

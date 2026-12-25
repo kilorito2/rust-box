@@ -21,3 +21,4 @@ token
 
 *.exe
 *.log
+/target/

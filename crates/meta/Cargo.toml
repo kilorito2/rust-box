@@ -1,0 +1,15 @@
+[package]
+name = "rustbox-meta"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+thiserror = "2.0.24"
+tracing = "0.1.45"
+
+[lints]
+workspace = true
