@@ -52,7 +52,7 @@ async fn replicates_both_ways() {
     b.write("hello.txt", "one");
     sync_all(&mut [&mut b, &mut a]).await;
     assert_eq!(a.tree()["hello.txt"], "one", "the change didn't arrive");
-    a.expect_trash("1");
+    assert_eq!(a.replaced(), [b"1"]);
 
     a.rm("docs");
     sync_all(&mut [&mut a, &mut b]).await;
@@ -819,7 +819,7 @@ async fn changes_while_uploading() {
         a.write("gone.txt", "x");
         let (cycle, guard) = a.start();
         cycle.pull().await.unwrap();
-        let plan = cycle.core.lock().unwrap().plan(&cycle.stop).unwrap();
+        let plan = cycle.core.lock().unwrap().plan(None, &cycle.stop).unwrap();
         a.write("a.txt", after);
         a.rm("gone.txt");
         let mut again = false;

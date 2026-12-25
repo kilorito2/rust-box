@@ -145,7 +145,7 @@ async fn versions_and_trash() {
     assert_eq!(a.problems(), vec![]);
 
     assert_eq!(names(&view.trash().await.unwrap()), "b.txt");
-    assert!(view.empty_trash("b.txt").await.unwrap() > 0);
+    view.empty_trash("b.txt").await.unwrap();
     assert_eq!(names(&view.trash().await.unwrap()), "");
     assert_eq!(view.empty_trash("").await.unwrap(), 0);
     c.quiet(&mut [&mut a]).await;

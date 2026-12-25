@@ -3,11 +3,14 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, anyhow};
 use rustbox_api::{Changes, Entry, key, valid_sha256, validate_path};
+use rustbox_vault::Cutter;
 use tokio_util::sync::CancellationToken;
 
 use crate::Error;
@@ -15,14 +18,35 @@ use crate::decide::{Action, Base, DIR_HASH, Remote as Seen, decide};
 use crate::fault::Fault;
 use crate::files::{Folder, STATE_FILE, Staged, base_name, inside, now, parent};
 use crate::os::is_missing;
-use crate::remote::Cached;
-use crate::root::Kind;
-use crate::scan::{Found, ignored, scan};
+use crate::parts::{Cut, Proof};
+use crate::remote::{Cached, PARTS_ABOVE};
+use crate::root::{Kind, stamp};
+use crate::scan::{Found, Snapshot, ignored, scan};
 use crate::state::{Record, State};
 use crate::status::Shared;
 
 /// From this size up, always ask whether the server already has it.
 const LINK_ABOVE: i64 = 1 << 20;
+
+/// How long new files are read before starting to send the first ones.
+const READ_FOR: Duration = Duration::from_secs(5);
+/// How many are read at once, at most.
+const READERS: usize = 6;
+/// Larger ones are read one at a time: several at once would only make the disk jump
+/// between them.
+const LARGE: i64 = 16 << 20;
+
+/// How often every file is looked at, instead of trusting what its folder says.
+const THOROUGH_EVERY: Duration = Duration::from_secs(5 * 60);
+/// The same as a fraction of the time, for when there are many files.
+const THOROUGH_SHARE: u32 = 50;
+
+/// A replaced version larger than this isn't kept if the server has just shown that it has
+/// it: with files of many gigabytes, each change would leave another copy behind.
+const KEEP_UP_TO: i64 = if cfg!(test) { 20 << 20 } else { 128 << 20 };
+/// How much is replaced before looking again at what the replaced versions take.
+const TRIM_AFTER: i64 = 128 << 20;
+const TRIM_AFTER_COUNT: i64 = 500;
 
 pub struct Core {
     /// Closed before letting go of the folder.
@@ -38,6 +62,12 @@ pub struct Core {
     dirs: HashMap<String, String>,
     /// Hash → where it ended up in the local trash.
     trashed: HashMap<String, String>,
+    /// How much was replaced since the last time the limit was checked.
+    replaced: i64,
+    /// The last thorough walk and how long it took.
+    thorough: Option<(Instant, Duration)>,
+    /// How long the last quick one took.
+    quick: Duration,
     quiet: Duration,
     shared: Arc<Shared>,
     pub folder: Arc<Folder>,
@@ -51,6 +81,8 @@ pub struct Task {
     pub path: String,
     local: Option<Cached>,
     remote: Option<Entry>,
+    /// The version of the server that has the same content as the local file.
+    synced: Option<i64>,
 }
 
 impl Task {
@@ -72,6 +104,19 @@ impl Task {
         }
     }
 
+    /// How much content it moves.
+    pub fn size(&self) -> i64 {
+        match self.action {
+            Action::Upload => self.local.as_ref().map_or(0, |l| l.found.size),
+            _ => self.remote.as_ref().map_or(0, |r| r.size),
+        }
+    }
+
+    /// The local file, and the version of the server that it is.
+    pub fn old(&self) -> Option<(&Cached, Option<i64>)> {
+        self.local.as_ref().map(|l| (l, self.synced))
+    }
+
     pub fn base_version(&self) -> i64 {
         self.remote.as_ref().map_or(0, |r| r.version)
     }
@@ -81,7 +126,9 @@ impl Task {
 pub struct Plan {
     pub tasks: Vec<Task>,
     pub again: bool,
-    /// How long walking the folder took.
+    /// New files that weren't read yet.
+    pub later: usize,
+    /// How long walking the folder and comparing takes.
     pub took: Duration,
 }
 
@@ -96,10 +143,29 @@ fn hash_of(e: &Entry) -> &str {
     if e.is_dir { DIR_HASH } else { &e.sha256 }
 }
 
+/// Finds out the hash of a file.
+fn read(folder: &Arc<Folder>, f: &Found, cutter: Option<&Cutter>, stop: &CancellationToken) -> Result<Cached, Fault> {
+    let Some(cutter) = cutter.filter(|_| f.size > PARTS_ABOVE) else {
+        let (hash, found) = folder.hash(&f.path, stop)?;
+        return Ok(Cached { found, hash, cuts: None });
+    };
+    // It's likely to be sent: finding out how it's cut at the same time saves reading it again.
+    let cut = Cut::new(folder.clone(), &f.path, cutter.clone(), stop)?;
+    let now = folder.root.lstat(&f.path)?;
+    let (hash, cuts) = cut.confirm()?;
+    if (now.size, now.mtime) != (f.size, f.mtime) {
+        return Err(Fault::Changing);
+    }
+    Ok(Cached { found: f.clone(), hash, cuts: Some(cuts) })
+}
+
 impl Core {
     pub fn new(state: State, folder: Arc<Folder>, quiet: Duration, shared: Arc<Shared>) -> Core {
         let (entries, known, hashes) = (HashMap::new(), HashSet::new(), HashMap::new());
-        Core { state, entries, known, cursor: 0, hashes, dirs: HashMap::new(), trashed: HashMap::new(), quiet, shared, folder }
+        let (dirs, trashed) = (HashMap::new(), HashMap::new());
+        // The first replacement checks the limit.
+        let replaced = TRIM_AFTER;
+        Core { state, entries, known, cursor: 0, hashes, dirs, trashed, replaced, thorough: None, quick: Duration::ZERO, quiet, shared, folder }
     }
 
     pub fn cursor(&self) -> i64 {
@@ -146,16 +212,75 @@ impl Core {
         self.entries.insert(key(&e.path), e);
     }
 
-    /// Walks the folder and compares it with the server.
-    pub fn plan(&mut self, stop: &CancellationToken) -> Result<Plan, Fault> {
+    /// Whether the file had that size and time when it was last read.
+    fn had(&self, key: &str, seen: (i64, i64)) -> bool {
+        self.state.files.get(key).is_some_and(|r| r.base.hash != DIR_HASH && (r.size, r.mtime) == seen)
+            || self.hashes.get(key).is_some_and(|c| (c.found.size, c.found.mtime) == seen)
+    }
+
+    /// Walks the folder. Most times it trusts what the folders say about files that didn't
+    /// change, which is a lot quicker; now and then it looks at every one.
+    fn walk(&mut self) -> Result<Snapshot, Fault> {
+        let began = Instant::now();
+        let quick = self.thorough.is_some_and(|(at, took)| at.elapsed() < THOROUGH_EVERY.max(THOROUGH_SHARE * took));
+        let snap = scan(&self.folder.root, &|key, seen| quick && self.had(key, seen)).context("read the folder")?;
+        if !quick {
+            self.thorough = Some((Instant::now(), began.elapsed()));
+        }
+        Ok(snap)
+    }
+
+    /// Whether nothing has to be done about a file or folder, not even writing it down.
+    fn settled(&self, key: &str, f: &Found) -> bool {
+        self.state.files.get(key).zip(self.entries.get(key)).is_some_and(|(r, e)| {
+            let same_file = (f.is_dir, f.mtime) == (r.base.hash == DIR_HASH, r.mtime) && (f.is_dir || f.size == r.size) && f.path == r.path;
+            same_file && !e.deleted && e.version == r.base.version && hash_of(e) == r.base.hash
+        })
+    }
+
+    /// Reads the files that are new or changed, several at once, for a while. Returns what
+    /// couldn't be read.
+    fn read_new(&mut self, snap: &Snapshot, now: i64, cutter: Option<&Cutter>, stop: &CancellationToken) -> HashMap<String, Fault> {
+        let is_new = |key: &str, f: &Found| !f.is_dir && !self.had(key, (f.size, f.mtime)) && !f.settling(now, self.quiet) && !snap.is_blocked(key);
+        let mut new: Vec<(&String, &Found)> = snap.files.iter().filter(|(key, f)| is_new(key, f)).collect();
+        new.sort_by(|a, b| a.1.path.cmp(&b.1.path));
+        let (next, large, done, began) = (AtomicUsize::new(0), Mutex::new(()), Mutex::new(Vec::new()), Instant::now());
+        let folder = &self.folder;
+        let work = || {
+            while !stop.is_cancelled() && (began.elapsed() < READ_FOR || next.load(Ordering::Relaxed) == 0) {
+                let Some((key, f)) = new.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                let _turn = (f.size > LARGE).then(|| large.lock().unwrap_or_else(PoisonError::into_inner));
+                let result = read(folder, f, cutter, stop);
+                done.lock().unwrap_or_else(PoisonError::into_inner).push(((*key).clone(), result));
+            }
+        };
+        let readers = thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, READERS).min(new.len());
+        if readers > 1 {
+            thread::scope(|s| (0..readers).for_each(|_| drop(s.spawn(work))));
+        } else {
+            work();
+        }
+        let mut failed = HashMap::new();
+        for (key, result) in done.into_inner().unwrap_or_else(PoisonError::into_inner) {
+            match result {
+                Ok(c) => drop(self.hashes.insert(key, c)),
+                Err(e) => drop(failed.insert(key, e)),
+            }
+        }
+        failed
+    }
+
+    /// Walks the folder and compares it with the server. `cutter` is how the files to send
+    /// are cut, if it's already known.
+    pub fn plan(&mut self, cutter: Option<&Cutter>, stop: &CancellationToken) -> Result<Plan, Fault> {
         // If the folder vanished (unplugged disk) those aren't deletions.
         if let Err(err) = self.folder.root.lstat(STATE_FILE) {
             tracing::warn!(%err, "the synced folder is missing");
             return Err(Fault::Fatal(Error::FolderMissing));
         }
-        let began = Instant::now();
-        let mut snap = scan(&self.folder.root).context("read the folder")?;
-        let took = began.elapsed();
+        let (start, began) = (Instant::now(), Instant::now());
+        let mut snap = self.walk()?;
+        let walked = began.elapsed();
         self.shared.new_round();
         for (key, o) in &snap.blocked {
             let wanted = self.entries.get(key).is_some_and(|e| !e.deleted);
@@ -166,9 +291,16 @@ impl Core {
         }
         self.dirs = snap.files.iter().filter(|(_, f)| f.is_dir).map(|(k, f)| (k.clone(), f.path.clone())).collect();
         self.hashes.retain(|k, _| snap.files.contains_key(k));
-        let keys: HashSet<String> = snap.files.keys().chain(self.state.files.keys()).chain(self.entries.keys()).cloned().collect();
+        let now = now();
+        let mut failed = self.read_new(&snap, now, cutter, stop);
+        let began = Instant::now();
+        // With many files, almost all of them are just as they were.
+        let here = snap.files.iter().filter(|(key, f)| !self.settled(key, f)).map(|(key, _)| key);
+        let gone = self.state.files.keys().filter(|key| !snap.files.contains_key(*key));
+        let there = self.entries.iter().filter(|(key, e)| !e.deleted && !snap.files.contains_key(*key) && !self.state.files.contains_key(*key));
+        let keys: Vec<String> = here.chain(gone).chain(there.map(|(key, _)| key)).cloned().collect();
 
-        let (mut tasks, mut again, now) = (Vec::new(), false, now());
+        let (mut tasks, mut again, mut later) = (Vec::new(), false, 0);
         for key in keys {
             if stop.is_cancelled() {
                 return Err(Fault::Canceled);
@@ -178,8 +310,13 @@ impl Core {
             }
             let mut local = None;
             if let Some(f) = snap.files.remove(&key) {
-                match self.identify(&key, &f, now, stop) {
-                    Ok(c) => local = Some(c),
+                match self.identify(&key, &f, failed.remove(&key)) {
+                    Ok(Some(c)) => local = Some(c),
+                    Ok(None) => {
+                        again = true;
+                        later += usize::from(!f.settling(now, self.quiet));
+                        continue;
+                    }
                     Err(Fault::Canceled) => return Err(Fault::Canceled),
                     Err(e) if matches!(e, Fault::Changing) || e.is_missing_file() => {
                         again = true; // or it was deleted during the walk
@@ -206,7 +343,9 @@ impl Core {
             }
             if action != Action::None {
                 let path = local.as_ref().map(|l| &l.found.path).or(entry.map(|e| &e.path)).or(record.map(|r| &r.path));
-                tasks.push(Task { action, path: path.cloned().unwrap_or_default(), local, remote: entry.cloned(), key });
+                let path = path.cloned().unwrap_or_default();
+                let synced = record.filter(|r| local.as_ref().is_some_and(|l| l.hash == r.base.hash)).map(|r| r.base.version);
+                tasks.push(Task { action, path, local, remote: entry.cloned(), synced, key });
             }
         }
         // When deleting, what's inside goes before the folder.
@@ -215,27 +354,27 @@ impl Core {
             let keys = if backwards(a) { Reverse(&a.key).cmp(&Reverse(&b.key)) } else { a.key.cmp(&b.key) };
             a.action.cmp(&b.action).then(keys)
         });
-        Ok(Plan { tasks, again, took })
+        // A thorough walk is an exception, and shouldn't make the next one wait.
+        if self.thorough.is_none_or(|(at, _)| at < start) {
+            self.quick = walked + began.elapsed();
+        }
+        Ok(Plan { tasks, again, later, took: self.quick })
     }
 
-    /// Returns a file's hash, without rereading it if size and time haven't changed.
-    fn identify(&mut self, key: &str, f: &Found, now: i64, stop: &CancellationToken) -> Result<Cached, Fault> {
+    /// Returns a file's hash, which was found out before if size and time haven't changed.
+    /// `None` if it hasn't been read yet.
+    fn identify(&self, key: &str, f: &Found, failed: Option<Fault>) -> Result<Option<Cached>, Fault> {
         if f.is_dir {
-            return Ok(Cached { found: f.clone(), hash: DIR_HASH.into() });
+            return Ok(Some(Cached { found: f.clone(), hash: DIR_HASH.into(), cuts: None }));
+        }
+        if let Some(e) = failed {
+            return Err(e);
         }
         if let Some(r) = self.state.files.get(key).filter(|r| r.base.hash != DIR_HASH && (r.size, r.mtime) == (f.size, f.mtime)) {
-            return Ok(Cached { found: f.clone(), hash: r.base.hash.clone() });
+            return Ok(Some(Cached { found: f.clone(), hash: r.base.hash.clone(), cuts: None }));
         }
-        if let Some(c) = self.hashes.get(key).filter(|c| (c.found.size, c.found.mtime) == (f.size, f.mtime)) {
-            return Ok(Cached { found: f.clone(), hash: c.hash.clone() });
-        }
-        if f.settling(now, self.quiet) {
-            return Err(Fault::Changing);
-        }
-        let (hash, found) = self.folder.hash(&f.path, stop)?;
-        let c = Cached { found, hash };
-        self.hashes.insert(key.to_owned(), c.clone());
-        Ok(c)
+        let known = self.hashes.get(key).filter(|c| (c.found.size, c.found.mtime) == (f.size, f.mtime));
+        Ok(known.map(|c| Cached { found: f.clone(), ..c.clone() }))
     }
 
     fn synced(&mut self, key: &str, f: Found, base: Base) -> Result<(), Fault> {
@@ -308,7 +447,8 @@ impl Core {
             self.forget(&t.key)?;
             return Ok(!gone);
         }
-        let kept = self.set_aside(&t.path, &local.hash)?;
+        let trashed = self.folder.to_trash(&t.path)?;
+        let kept = self.set_aside(&t.path, trashed, &local.hash, false)?;
         match &kept {
             Some(copy) => tracing::warn!(path = t.path, copy, "edited while being deleted, keeping it"),
             None => tracing::info!(path = t.path, "deleted on another device, sent to the local trash"),
@@ -317,17 +457,48 @@ impl Core {
         Ok(kept.is_some())
     }
 
-    /// Sends a file to the local trash. If it no longer has the expected content, it was
-    /// just edited: it becomes a conflict copy instead of going to the trash, and this
-    /// returns its name.
-    fn set_aside(&mut self, p: &str, want: &str) -> Result<Option<String>, Fault> {
-        let trashed = self.folder.to_trash(p)?;
+    /// Decides about a file that was just taken out of `p`. If it no longer has the expected
+    /// content, it was edited in the last moment: it becomes a conflict copy, and this
+    /// returns its name. `sure` means that it's known to have it.
+    fn set_aside(&mut self, p: &str, trashed: String, want: &str, sure: bool) -> Result<Option<String>, Fault> {
         // It can't be canceled: halfway, an edit would be left in the trash.
-        if self.folder.hash(&trashed, &CancellationToken::new()).is_ok_and(|(hash, _)| hash == want) {
+        if sure || self.folder.hash(&trashed, &CancellationToken::new()).is_ok_and(|(hash, _)| hash == want) {
             self.trashed.insert(want.to_owned(), trashed);
             return Ok(None);
         }
         self.folder.to_conflict(&trashed, p).map(Some)
+    }
+
+    /// Takes out of the way a file whose next version arrived.
+    fn replace(&mut self, p: &str, want: &str, proof: Option<&Proof>) -> Result<Option<String>, Fault> {
+        // While this is open, no program can start writing to it.
+        let quiet = proof.and_then(|proof| {
+            let file = self.folder.root.open_quiet(p).ok()?;
+            (stamp(&file).ok()? == proof.stamp).then_some(file)
+        });
+        let replaced = self.folder.to_replaced(p)?;
+        self.set_aside(p, replaced, want, quiet.is_some())
+    }
+
+    /// Lets go of a replaced version if it's too large to keep, and the oldest ones if they
+    /// add up to too much.
+    fn trim(&mut self, old: &Cached, proof: Option<&Proof>) {
+        if old.found.size > KEEP_UP_TO
+            && proof.is_some_and(|p| p.on_server)
+            && let Some(replaced) = self.trashed.remove(&old.hash)
+        {
+            if let Err(err) = self.folder.root.remove(&replaced) {
+                tracing::warn!(%err, "couldn't remove a replaced version");
+            }
+            return;
+        }
+        self.replaced += old.found.size.max(TRIM_AFTER / TRIM_AFTER_COUNT);
+        if self.replaced >= TRIM_AFTER {
+            self.replaced = 0;
+            if let Err(err) = self.folder.trim_replaced() {
+                tracing::warn!(%err, "couldn't limit the replaced versions");
+            }
+        }
     }
 
     /// Translates a server path to this device's: folders that already exist keep the
@@ -344,7 +515,7 @@ impl Core {
 
     /// Sets aside whatever takes the place of a path coming from the server and gets its
     /// parent folder ready. Returns the local path and whether a conflict copy was made.
-    fn make_room(&mut self, t: &Task) -> Result<(String, bool), Fault> {
+    fn make_room(&mut self, t: &Task, proof: Option<&Proof>) -> Result<(String, bool), Fault> {
         let dst = self.local_path(&t.remote()?.path);
         let aside = match &t.local {
             None => self.folder.clear_way(&dst)?,
@@ -353,7 +524,11 @@ impl Core {
                 if self.folder.remove_dir(&l.found.path)? { None } else { Some(self.folder.to_conflict(&l.found.path, &l.found.path)?) }
             }
             Some(l) if t.action == Action::Conflict => Some(self.folder.to_conflict(&l.found.path, &l.found.path)?),
-            Some(l) => self.set_aside(&l.found.path, &l.hash)?,
+            Some(l) if t.remote()?.is_dir => {
+                let trashed = self.folder.to_trash(&l.found.path)?;
+                self.set_aside(&l.found.path, trashed, &l.hash, false)?
+            }
+            Some(l) => self.replace(&l.found.path, &l.hash, proof)?,
         };
         if let Some(copy) = &aside {
             tracing::warn!(path = dst, copy, "conflict: keeping both versions");
@@ -374,7 +549,7 @@ impl Core {
     }
 
     fn make_dir(&mut self, t: &Task) -> Result<bool, Fault> {
-        let (dst, aside) = self.make_room(t)?;
+        let (dst, aside) = self.make_room(t, None)?;
         self.mkdirs(&dst)?;
         let found = Found { path: dst, is_dir: true, ..Found::default() };
         self.synced(&t.key, found, Base { version: t.remote()?.version, hash: DIR_HASH.into() })?;
@@ -388,7 +563,7 @@ impl Core {
         let missing = folders.filter_map(|dir| {
             let entry = self.entries.get(&key(dir));
             let found = Found { path: dir.to_owned(), is_dir: true, ..Found::default() };
-            entry.is_none_or(|e| e.deleted).then(|| (Cached { found, hash: DIR_HASH.into() }, entry.map_or(0, |e| e.version)))
+            entry.is_none_or(|e| e.deleted).then(|| (Cached { found, hash: DIR_HASH.into(), cuts: None }, entry.map_or(0, |e| e.version)))
         });
         missing.collect()
     }
@@ -421,13 +596,16 @@ impl Core {
     /// Puts an already downloaded file where it belongs. On a conflict, the local one is
     /// kept under another name and uploads as a new file in the next cycle.
     pub fn place(&mut self, t: &Task, staged: &Staged) -> Result<bool, Fault> {
-        let (dst, aside) = self.make_room(t)?;
+        let (dst, aside) = self.make_room(t, staged.old.as_ref())?;
         match self.folder.place(staged, &dst) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(true), // another file showed up in between: compare again
             placed => placed?,
         }
         tracing::info!(path = dst, version = staged.base.version, "downloaded");
         self.synced(&t.key, Found { path: dst, ..staged.info.clone() }, staged.base.clone())?;
+        if let Some(old) = t.local.as_ref().filter(|l| !aside && !l.found.is_dir) {
+            self.trim(old, staged.old.as_ref());
+        }
         Ok(aside)
     }
 }

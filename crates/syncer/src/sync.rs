@@ -19,6 +19,9 @@ use crate::status::Shared;
 
 /// Files transferred at the same time.
 const TRANSFERS: usize = 4;
+/// With small files, most of the time goes in waiting for the other end and for the disk.
+const SMALL_TRANSFERS: usize = 16;
+const SMALL: i64 = 256 << 10;
 
 /// What a cycle needs. Work on the folder goes on in its own thread even if the cycle is
 /// dropped: `stop`, canceled then, keeps whatever was still waiting from starting. What
@@ -76,9 +79,10 @@ impl Cycle {
 
     pub async fn reconcile(&self) -> Result<Reconciled, Fault> {
         let stop = self.stop.clone();
-        let plan = self.with_core(move |core| core.plan(&stop)).await?;
+        let cutter = self.remote.cutter_to_send().await;
+        let plan = self.with_core(move |core| core.plan(cutter.as_ref(), &stop)).await?;
         let (mut again, took) = (plan.again, plan.took);
-        self.shared.start(plan.tasks.iter().map(|t| t.action));
+        self.shared.start(plan.tasks.iter().map(|t| t.action), plan.later);
         let _finish = Finish(&self.shared);
         let (moves, rest): (Vec<_>, Vec<_>) = plan.tasks.into_iter().map(Arc::new).partition(|t| t.transfers());
         for t in rest {
@@ -146,15 +150,16 @@ impl Cycle {
     /// Moves content over several connections at once. Only the network part is parallel:
     /// the folder and the state are touched one task at a time, as each transfer finishes.
     pub async fn transfer(&self, tasks: Vec<Arc<Task>>, again: &mut bool) -> Result<ControlFlow<()>, Fault> {
-        let mut tasks = tasks.into_iter();
+        let mut tasks = tasks.into_iter().peekable();
         let mut running = JoinSet::new(); // dropping it cancels those on their way
         let mut by_id = HashMap::new();
         loop {
-            while running.len() < TRANSFERS
-                && let Some(t) = tasks.next()
-            {
+            let large = by_id.values().filter(|t: &&Arc<Task>| t.size() > SMALL).count();
+            let room = |t: &Arc<Task>| running.len() < if large == 0 && t.size() <= SMALL { SMALL_TRANSFERS } else { TRANSFERS };
+            if let Some(t) = tasks.next_if(room) {
                 let id = running.spawn(self.clone().transfer_one(t.clone())).id();
                 by_id.insert(id, t);
+                continue;
             }
             let Some(done) = running.join_next_with_id().await else { return Ok(ControlFlow::Continue(())) };
             let (id, result) = match done {
@@ -186,7 +191,7 @@ impl Cycle {
                 return Ok(Moved::Downloaded(staged));
             }
         }
-        self.remote.download(self.folder.clone(), remote, t.local().ok(), &self.stop).await.map(Moved::Downloaded)
+        self.remote.download(self.folder.clone(), remote, t.old(), &self.stop).await.map(Moved::Downloaded)
     }
 
     /// Writes what is here to the server.

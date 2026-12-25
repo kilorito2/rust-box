@@ -26,6 +26,8 @@ struct Board {
     problems: HashMap<String, Problem>,
     /// From the previous one, to avoid repeating warnings in the log.
     previous: HashMap<String, Problem>,
+    /// Files are being read and sent little by little: the next cycle goes on with the count.
+    unfinished: bool,
 }
 
 impl Shared {
@@ -54,10 +56,13 @@ impl Shared {
         }
     }
 
-    pub fn start(&self, actions: impl Iterator<Item = Action>) {
-        let total = actions.filter(|a| counts(*a)).count();
+    /// `later` is how many files are left for the next cycles.
+    pub fn start(&self, actions: impl Iterator<Item = Action>, later: usize) {
         let mut b = self.board();
-        (b.now.total, b.now.done, b.now.current) = (total, 0, String::new());
+        let done = if b.unfinished { b.now.done } else { 0 };
+        let total = done + actions.filter(|a| counts(*a)).count() + later;
+        (b.now.total, b.now.done, b.now.current) = (total, done, String::new());
+        b.unfinished = later > 0;
         if total > 0 && b.now.phase != Phase::Starting {
             b.now.phase = Phase::Syncing;
         }
@@ -115,18 +120,23 @@ mod tests {
         assert_eq!(s.status().problems.len(), 1, "still shown while syncing");
         assert!(!s.problem("a", "A", "x".into()), "already reported");
         assert!(s.problem("b", "B", "x".into()));
-        s.start([Action::Forget, Action::Upload, Action::Download].into_iter());
+        s.start([Action::Forget, Action::Upload, Action::Download].into_iter(), 0);
         assert_eq!((s.status().phase, s.status().total), (Phase::Starting, 2));
         s.set(Phase::Ok, String::new());
         s.new_round();
         assert_eq!(s.status().problems, []);
         assert!(s.status().last_ok.is_some());
-        s.start([Action::Upload].into_iter());
+        s.start([Action::Upload].into_iter(), 3);
         s.working("c");
         s.done(Action::Upload);
         s.done(Action::Adopt);
         let now = s.status();
         assert_eq!((now.phase, now.done, now.current.as_str(), now.problems.len()), (Phase::Syncing, 1, "c", 2));
+        assert_eq!(now.total, 4);
+        s.start([Action::Upload, Action::Upload].into_iter(), 0);
+        assert_eq!((s.status().total, s.status().done), (3, 1), "it goes on with the count");
+        s.start([Action::Upload].into_iter(), 0);
+        assert_eq!((s.status().total, s.status().done), (1, 0));
     }
 
     #[test]

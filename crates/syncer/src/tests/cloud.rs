@@ -31,7 +31,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::sleep;
 
 use crate::files::TRASH_DIR;
-use crate::scan::scan;
+use crate::scan::{scan, thorough};
 use crate::{Client, Config, Syncer};
 
 /// `None` cuts the connection without answering.
@@ -328,6 +328,16 @@ impl Pc {
         assert!(read(&self.full(TRASH_DIR), true).values().any(|v| v == content), "{}: {content:?} isn't in the trash", self.name);
     }
 
+    /// The contents of the versions that another device replaced.
+    pub fn replaced(&self) -> Vec<Vec<u8>> {
+        let mut left = vec![self.full(crate::files::REPLACED_DIR)];
+        let mut out = Vec::new();
+        while let Some(p) = left.pop() {
+            if p.is_dir() { left.extend(fs::read_dir(p).unwrap().map(|e| e.unwrap().path())) } else { out.push(fs::read(p).unwrap()) }
+        }
+        out
+    }
+
     /// Checks that `rel` holds `current` and that there is a copy with `other`.
     #[track_caller]
     pub fn expect_conflict(&self, rel: &str, current: &str, by: &str, other: &str) {
@@ -340,7 +350,7 @@ impl Pc {
 
     /// The folders as they look on the disk.
     pub fn dirs(&self) -> String {
-        let mut dirs: Vec<_> = scan(&self.folder.root).unwrap().files.into_values().filter(|f| f.is_dir).map(|f| f.path).collect();
+        let mut dirs: Vec<_> = scan(&self.folder.root, &thorough).unwrap().files.into_values().filter(|f| f.is_dir).map(|f| f.path).collect();
         dirs.sort();
         dirs.join(" ")
     }

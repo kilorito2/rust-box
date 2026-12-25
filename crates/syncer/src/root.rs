@@ -12,7 +12,7 @@ mod system;
 #[path = "root/windows.rs"]
 mod system;
 
-pub use system::Root;
+pub use system::{Root, stamp};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -39,6 +39,18 @@ pub struct Entry {
     /// One of the hidden links Windows leaves for compatibility. The ones a person
     /// creates don't have those attributes.
     pub system_link: bool,
+    /// Size and time according to the folder, if it says. They may be out of date while a
+    /// program has the file open, or if it has another name somewhere else.
+    pub seen: Option<(i64, i64)>,
+}
+
+/// If it's the same, nobody wrote to the file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp {
+    size: i64,
+    mtime: i64,
+    /// The last change of any kind, which programs don't usually set.
+    changed: i128,
 }
 
 impl Root {

@@ -60,14 +60,22 @@ pub fn ignored(p: &str) -> bool {
     })
 }
 
-/// Walks the folder without following links.
-pub fn scan(root: &Root) -> io::Result<Snapshot> {
+/// Walks the folder without following links. `known` tells whether a file, by its key, had
+/// that size and time the last time: then what the folder says about it is enough, and it
+/// doesn't have to be opened, which takes a lot longer.
+pub fn scan(root: &Root, known: &dyn Fn(&str, (i64, i64)) -> bool) -> io::Result<Snapshot> {
     let mut out = Snapshot::default();
-    walk(root, ".", &mut out)?; // without access to the root nothing can be concluded
+    walk(root, ".", known, &mut out)?; // without access to the root nothing can be concluded
     Ok(out)
 }
 
-fn walk(root: &Root, dir: &str, out: &mut Snapshot) -> io::Result<()> {
+/// Doesn't trust what the folder says about its files.
+#[cfg(test)]
+pub fn thorough(_: &str, _: (i64, i64)) -> bool {
+    false
+}
+
+fn walk(root: &Root, dir: &str, known: &dyn Fn(&str, (i64, i64)) -> bool, out: &mut Snapshot) -> io::Result<()> {
     let mut entries = root.read_dir(dir)?;
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     for entry in entries {
@@ -92,9 +100,12 @@ fn walk(root: &Root, dir: &str, out: &mut Snapshot) -> io::Result<()> {
                 Kind::Other => Err("it's a link or a special file, and those aren't synced".into()),
                 // What the folder says about a file may be out of date. If it was just
                 // deleted, the next walk confirms it.
-                Kind::File => match root.lstat(&path) {
-                    Ok(m) => Ok(Found { path: path.clone(), is_dir: false, size: m.size, mtime: m.mtime }),
-                    Err(e) => Err(e.to_string()),
+                Kind::File => match entry.seen.filter(|seen| known(&key, *seen)) {
+                    Some((size, mtime)) => Ok(Found { path: path.clone(), is_dir: false, size, mtime }),
+                    None => match root.lstat(&path) {
+                        Ok(m) => Ok(Found { path: path.clone(), is_dir: false, size: m.size, mtime: m.mtime }),
+                        Err(e) => Err(e.to_string()),
+                    },
                 },
             }
         };
@@ -102,7 +113,7 @@ fn walk(root: &Root, dir: &str, out: &mut Snapshot) -> io::Result<()> {
             Ok(f) => {
                 let is_dir = f.is_dir;
                 out.files.insert(key.clone(), f);
-                if is_dir && let Err(e) = walk(root, &path, out) {
+                if is_dir && let Err(e) = walk(root, &path, known, out) {
                     out.blocked.insert(key, Obstacle { path, reason: e.to_string() });
                 }
             }
@@ -144,7 +155,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("Docs/Año")).unwrap();
         std::fs::write(dir.join("Docs/Año/Ñ.txt"), "123").unwrap();
         std::fs::write(dir.join("Docs/x.tmp"), "").unwrap();
-        let mut s = scan(&Root::open(&dir).unwrap()).unwrap();
+        let mut s = scan(&Root::open(&dir).unwrap(), &thorough).unwrap();
         let mut keys: Vec<_> = s.files.keys().cloned().collect();
         keys.sort();
         assert_eq!(keys, ["docs", "docs/año", "docs/año/ñ.txt"]);
@@ -153,6 +164,25 @@ mod tests {
         assert!(!s.is_blocked("docs/año"));
         s.blocked.insert("docs".into(), Obstacle { path: "Docs".into(), reason: String::new() });
         assert!(s.is_blocked("docs/año/ñ.txt") && s.is_blocked("docs") && !s.is_blocked("docs2"));
+    }
+
+    /// The two ways of finding out about a file agree, to the last digit.
+    #[test]
+    fn what_the_folder_says() {
+        let dir = rustbox_testutil::dir();
+        for i in 0..50 {
+            std::fs::write(dir.join(format!("{i}.txt")), "x".repeat(i)).unwrap();
+        }
+        let root = Root::open(&dir).unwrap();
+        let slow = scan(&root, &thorough).unwrap().files;
+        let asked = std::cell::Cell::new(0);
+        let known = |key: &str, seen| {
+            asked.set(asked.get() + 1);
+            assert_eq!(seen, (slow[key].size, slow[key].mtime), "{key}");
+            true
+        };
+        assert_eq!(scan(&root, &known).unwrap().files, slow);
+        assert_eq!(asked.get(), if cfg!(windows) { 50 } else { 0 });
     }
 
     /// Names that other programs can create and Windows itself doesn't handle well.
@@ -168,7 +198,7 @@ mod tests {
         let broken = std::ffi::OsString::from_wide(&[0xD800, u16::from(b'x')]);
         std::fs::write(verbatim.join(&broken), "1").unwrap();
         let root = Root::open(&dir).unwrap();
-        let s = scan(&root).unwrap();
+        let s = scan(&root, &thorough).unwrap();
         assert!(s.files.is_empty(), "{:?}", s.files);
         assert_eq!(s.blocked.len(), 3);
         assert!(s.blocked.values().all(|o| o.reason.starts_with("invalid path")), "{:?}", s.blocked);

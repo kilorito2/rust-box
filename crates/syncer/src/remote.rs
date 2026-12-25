@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -28,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 use crate::decide::Base;
 use crate::fault::Fault;
 use crate::files::{Content, Folder, Staged};
-use crate::parts::{Cut, Recipe, Sending};
+use crate::parts::{Cut, Cuts, Old, Recipe, Sending, Source as Local};
 use crate::scan::Found;
 
 /// No progress in a transfer.
@@ -42,7 +43,7 @@ const EXPECT_ABOVE: i64 = 256 << 10;
 /// How much of a file is read at a time.
 const CHUNK: u64 = 64 << 10;
 /// Up to this size, a file goes and comes whole: finding out what changed isn't worth it.
-const PARTS_ABOVE: i64 = 1 << 20;
+pub const PARTS_ABOVE: i64 = 1 << 20;
 /// How many chunks the server is asked about at once.
 const ASK_ABOUT: usize = 64 << 10;
 /// With a content in chunks, the server may have to read it again whole before answering:
@@ -58,6 +59,8 @@ pub const QUEUE: usize = 4;
 pub struct Cached {
     pub found: Found,
     pub hash: String,
+    /// If it was cut when it was read, to send it.
+    pub cuts: Option<Arc<Cuts>>,
 }
 
 #[derive(Clone)]
@@ -73,11 +76,13 @@ pub struct Remote {
     pub nearby: bool,
     /// How the server cuts contents, once it's known.
     pub cutter: Arc<Mutex<Option<Cutter>>>,
+    /// Whether the server was asked in advance.
+    asked: Arc<AtomicBool>,
 }
 
 impl Remote {
     pub fn new(client: Client, token: String, vault: Option<Arc<Vault>>, nearby: bool) -> Remote {
-        Remote { client, token, stall: STALL_TIMEOUT, vault, nearby, cutter: Arc::default() }
+        Remote { client, token, stall: STALL_TIMEOUT, vault, nearby, cutter: Arc::default(), asked: Arc::default() }
     }
 
     /// Sends a request and waits for the head of a successful response.
@@ -194,13 +199,10 @@ impl Remote {
     }
 
     /// How contents have to be cut to find out what the server already has. `None` if it's
-    /// an older one, which only takes them whole, or if it isn't worth it.
+    /// an older one, which only takes them whole.
     async fn cutter(&self) -> Result<Option<Cutter>, Fault> {
         if let Some(vault) = &self.vault {
             return Ok(Some(vault.cutter().clone()));
-        }
-        if self.nearby {
-            return Ok(None);
         }
         let known = self.cutter.lock().unwrap_or_else(PoisonError::into_inner).clone();
         if known.is_some() {
@@ -215,6 +217,19 @@ impl Remote {
         let cutter = info.cuts.and_then(|c| Some(Cutter::new(c.seed, key(&c.key)?)));
         self.cutter.lock().unwrap_or_else(PoisonError::into_inner).clone_from(&cutter);
         Ok(cutter)
+    }
+
+    /// The same for those that are going to be sent, which are cut as they are read. It never
+    /// fails, because it can also be done later, and it asks only once.
+    pub async fn cutter_to_send(&self) -> Option<Cutter> {
+        if self.nearby && self.vault.is_none() {
+            return None;
+        }
+        let known = self.cutter.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        if known.is_some() || (self.vault.is_none() && self.asked.swap(true, Ordering::Relaxed)) {
+            return known;
+        }
+        self.cutter().await.ok().flatten()
     }
 
     /// Writes a path without sending content: a folder, or a file whose content the
@@ -244,7 +259,7 @@ impl Remote {
     /// Sends a file. If it changed after the hash was computed, the server rejects the
     /// content and the next cycle recomputes it.
     pub async fn upload(&self, folder: Arc<Folder>, base: i64, f: &Cached, stop: &CancellationToken) -> Result<Entry, Fault> {
-        if (self.vault.is_some() || f.found.size > PARTS_ABOVE)
+        if (self.vault.is_some() || (f.found.size > PARTS_ABOVE && !self.nearby))
             && let Some(cutter) = self.cutter().await?
         {
             return self.upload_parts(folder, base, f, cutter, stop).await;
@@ -257,8 +272,12 @@ impl Remote {
 
     /// Sends only the chunks that the server lacks.
     async fn upload_parts(&self, folder: Arc<Folder>, base: i64, f: &Cached, cutter: Cutter, stop: &CancellationToken) -> Result<Entry, Fault> {
-        let (path, stop) = (f.found.path.clone(), stop.clone());
-        let cut = spawn_blocking(move || Cut::new(folder, &path, cutter, &stop)).await.map_err(panicked)??;
+        let (path, stop, hash, known) = (f.found.path.clone(), stop.clone(), f.hash.clone(), f.cuts.clone());
+        let cut = move || match known {
+            Some(cuts) => Cut::again(folder, &path, cuts, hash),
+            None => Cut::new(folder, &path, cutter, &stop),
+        };
+        let cut = spawn_blocking(cut).await.map_err(panicked)??;
         if cut.hash != f.hash {
             return Err(Fault::Changing);
         }
@@ -322,15 +341,28 @@ impl Remote {
     }
 
     /// Leaves the content in a temporary file, already verified. `old` is a local file that
-    /// may have part of it.
-    pub async fn download(&self, folder: Arc<Folder>, e: &Entry, old: Option<&Cached>, stop: &CancellationToken) -> Result<Staged, Fault> {
+    /// may have part of it, and the version of the server with the same content, if any.
+    pub async fn download(&self, folder: Arc<Folder>, e: &Entry, old: Option<(&Cached, Option<i64>)>, stop: &CancellationToken) -> Result<Staged, Fault> {
+        let version = old.and_then(|(_, version)| version);
+        let old = old.map(|(old, _)| old);
         if let Some(old) = old.filter(|old| !old.found.is_dir && old.found.size.min(e.size) > PARTS_ABOVE)
             && let Some(cutter) = self.cutter().await?
         {
+            if let Some(names) = self.names_of(e, version, &old.hash).await? {
+                let (within, path, cutter) = (folder.clone(), old.found.path.clone(), cutter.clone());
+                let result = match spawn_blocking(move || Old::open(within, &path, cutter, names)).await.map_err(panicked)? {
+                    Ok(old) => self.fetch(folder.clone(), &e.path, Some(Local::Told(old))).await,
+                    Err(e) => Err(e),
+                };
+                match result {
+                    Err(err) if !matches!(err, Fault::Unreachable(_) | Fault::Canceled) => tracing::info!(path = e.path, %err, "looking for what changed"),
+                    result => return result,
+                }
+            }
             let (within, path, stop) = (folder.clone(), old.found.path.clone(), stop.clone());
             let cut = spawn_blocking(move || Cut::new(within, &path, cutter, &stop)).await.map_err(panicked)?;
             let result = match cut {
-                Ok(cut) => self.fetch(folder.clone(), &e.path, Some(cut)).await,
+                Ok(cut) => self.fetch(folder.clone(), &e.path, Some(Local::Read(cut, old.hash.clone()))).await,
                 Err(e) => Err(e),
             };
             match result {
@@ -341,7 +373,27 @@ impl Remote {
         self.fetch(folder, &e.path, None).await
     }
 
-    async fn fetch(&self, folder: Arc<Folder>, path: &str, old: Option<Cut>) -> Result<Staged, Fault> {
+    /// The chunks of an earlier version of a file, if the server still has it and it's the
+    /// content with that hash.
+    async fn names_of(&self, e: &Entry, version: Option<i64>, hash: &str) -> Result<Option<Vec<Name>>, Fault> {
+        let Some(version) = version else { return Ok(None) };
+        let (at, version) = (self.at(&e.path)?, version.to_string());
+        let params = [("path", at.as_str()), ("version", &version), ("parts", "list")];
+        let ask = async {
+            let res = self.send(Method::GET, route::CONTENT, &params, HeaderMap::new(), body("")).await?;
+            if text(&res, header::PARTS).is_empty() || self.received(&at, &res)?.base.hash != hash {
+                return Ok(None);
+            }
+            read_names(&mut res.into_body(), self.stall).await.map(|(names, _)| Some(names))
+        };
+        match timeout(JSON_TIMEOUT, ask).await.unwrap_or_else(|_| Err(too_slow())) {
+            Err(e @ Fault::Unreachable(_)) => Err(e),
+            Err(_) => Ok(None), // it can do without
+            names => names,
+        }
+    }
+
+    async fn fetch(&self, folder: Arc<Folder>, path: &str, old: Option<Local>) -> Result<Staged, Fault> {
         let at = self.at(path)?;
         let mut params = vec![("path", at.as_str())];
         if old.is_some() {
@@ -367,7 +419,7 @@ impl Remote {
         let (names, rest) = read_names(&mut body, self.stall).await?;
         let recipe = Recipe { names, old, vault: self.vault.clone() };
         let missing = recipe.missing();
-        let writing = spawn_blocking(move || folder.stage_parts(content, &recipe, chunks));
+        let writing = spawn_blocking(move || folder.stage_parts(content, recipe, chunks));
         let receiving = async {
             if parts == "all" {
                 let _ = queue.send(Some(rest)).await;

@@ -479,7 +479,7 @@ async function versionsBox(f) {
 async function trashView() {
   const { files, hasMore } = await get("/api/trash");
   const total = files.reduce((n, f) => n + f.size, 0);
-  const wipe = async (body, done) => { const r = await post("/api/trash/empty", body); notice(`${done} ${size(r.freedBytes)} freed.`); await draw(true); };
+  const wipe = async (body, done) => { const r = await post("/api/trash/empty", body); notice(r.freedBytes > 0 ? `${done} ${size(r.freedBytes)} freed.` : done); await draw(true); };
   const restore = async (f) => post("/api/restore", { path: f.path, version: f.version });
   return [title(files.length ? "Deleted files" : "Nothing deleted", files.length ? files.length.toLocaleString("en-US") + (hasMore ? "+" : "") : ""),
     h("p", {}, "Whatever is deleted on any of your devices stays here. ", state.host

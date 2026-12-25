@@ -21,13 +21,20 @@ use crate::Error;
 use crate::decide::Base;
 use crate::fault::Fault;
 use crate::os::{hide, is_missing};
-use crate::parts::Recipe;
+use crate::parts::{Proof, Recipe};
 use crate::root::{Kind, Meta, Root, from_unix_millis, unix_nanos};
 use crate::scan::{Found, ignored};
 
 pub const TMP_DIR: &str = ".rustbox/tmp";
 pub const TRASH_DIR: &str = ".rustbox/trash";
+/// Versions that another device replaced. The server has them, so these are only at hand
+/// for a while, unlike what goes to the trash.
+pub const REPLACED_DIR: &str = ".rustbox/replaced";
 pub const STATE_FILE: &str = ".rustbox/state.db";
+
+/// What the replaced versions may take, and how many there may be.
+const REPLACED_MAX: u64 = 1 << 30;
+const REPLACED_COUNT: usize = 5000;
 
 const TRASH_STAMP: &[BorrowedFormatItem] = format_description!("[year]-[month]-[day] [hour].[minute].[second]");
 const STAMP_LEN: usize = "2006-01-02 15.04.05".len();
@@ -55,6 +62,8 @@ pub struct Staged {
     tmp: String,
     pub base: Base,
     pub info: Found,
+    /// What was found out about the file it replaces.
+    pub old: Option<Proof>,
     folder: Arc<Folder>,
 }
 
@@ -74,7 +83,7 @@ impl Folder {
             return Err(Fault::Fatal(Error::FolderMissing));
         }
         let root = Root::open(dir)?;
-        for d in [TMP_DIR, TRASH_DIR] {
+        for d in [TMP_DIR, TRASH_DIR, REPLACED_DIR] {
             root.mkdir_all(d, true)?;
         }
         hide(&dir.join(META_DIR));
@@ -170,11 +179,16 @@ impl Folder {
 
     /// Moves a file to the local trash, keeping its path. Returns where it is now.
     pub fn to_trash(&self, p: &str) -> io::Result<String> {
-        self.to_trash_at(p, local_now())
+        self.keep_in(TRASH_DIR, p, local_now())
     }
 
-    fn to_trash_at(&self, p: &str, at: OffsetDateTime) -> io::Result<String> {
-        let dst = format!("{TRASH_DIR}/{}-{}/{p}", stamp(at), &random()[..6]);
+    /// The same for a version that another device replaced.
+    pub fn to_replaced(&self, p: &str) -> io::Result<String> {
+        self.keep_in(REPLACED_DIR, p, local_now())
+    }
+
+    fn keep_in(&self, dir: &str, p: &str, at: OffsetDateTime) -> io::Result<String> {
+        let dst = format!("{dir}/{}-{}/{p}", stamp(at), &random()[..6]);
         self.root.mkdir_all(parent(&dst), true)?;
         self.rename(p, &dst)?;
         Ok(dst)
@@ -256,8 +270,14 @@ impl Folder {
     }
 
     /// The same for content in chunks: `chunks` only brings those `recipe` lacks.
-    pub fn stage_parts(self: &Arc<Self>, content: Content, recipe: &Recipe, chunks: mpsc::Receiver<Option<Bytes>>) -> Result<Staged, Fault> {
-        self.write_temp(content, |tmp, each| recipe.follow(&self.root.open_file(tmp)?, chunks, each))
+    pub fn stage_parts(self: &Arc<Self>, content: Content, recipe: Recipe, chunks: mpsc::Receiver<Option<Bytes>>) -> Result<Staged, Fault> {
+        let mut proof = None;
+        let mut staged = self.write_temp(content, |tmp, each| {
+            proof = recipe.follow(&self.root.open_file(tmp)?, chunks, each)?;
+            Ok(())
+        })?;
+        staged.old = proof;
+        Ok(staged)
     }
 
     /// Writes the whole content and makes sure it's on the disk before closing the file.
@@ -268,7 +288,7 @@ impl Folder {
     ) -> Result<Staged, Fault> {
         let tmp = temp_name();
         let mut file = self.root.create_new(&tmp)?;
-        let mut staged = Staged { tmp, base: content.base, info: Found::default(), folder: self.clone() };
+        let mut staged = Staged { tmp, base: content.base, info: Found::default(), old: None, folder: self.clone() };
         let mut hash = Sha256::new();
         write(&staged.tmp, &mut |data| {
             hash.update(data);
@@ -291,24 +311,64 @@ impl Folder {
         if hash != content.base.hash || self.rename(trashed, &tmp).is_err() {
             return None;
         }
-        let mut staged = Staged { tmp, base: content.base.clone(), info: Found::default(), folder: self.clone() };
+        let mut staged = Staged { tmp, base: content.base.clone(), info: Found::default(), old: None, folder: self.clone() };
         staged.finish(content.mtime).ok()?;
         Some(staged)
     }
 
-    /// Removes from the trash whatever went in more than `days` days ago.
+    /// Removes from the trash, and from the replaced versions, whatever went in more than
+    /// `days` days ago.
     pub fn purge_trash(&self, days: u32) -> io::Result<()> {
         let now = local_now();
         let cutoff = PrimitiveDateTime::new(now.date(), now.time()).checked_sub(time::Duration::days(days.into()));
         let mut result = Ok(());
-        for entry in self.root.read_dir(TRASH_DIR)? {
-            let at = entry.name.to_str().and_then(|n| n.get(..STAMP_LEN)).and_then(|s| PrimitiveDateTime::parse(s, TRASH_STAMP).ok());
-            if at.is_some() && at < cutoff {
-                let name = inside(TRASH_DIR, &entry.name.to_string_lossy());
-                result = self.root.remove_all(name).and(result); // the others still have to go
+        for dir in [TRASH_DIR, REPLACED_DIR] {
+            for name in self.kept(dir)? {
+                if stamped(&name).is_some_and(|at| Some(at) < cutoff) {
+                    result = self.root.remove_all(inside(dir, &name)).and(result); // the others still have to go
+                }
             }
         }
         result
+    }
+
+    /// Removes the oldest replaced versions, if they take too much.
+    pub fn trim_replaced(&self) -> io::Result<()> {
+        self.trim_replaced_to(REPLACED_MAX, REPLACED_COUNT)
+    }
+
+    fn trim_replaced_to(&self, max: u64, count: usize) -> io::Result<()> {
+        let mut names: Vec<_> = self.kept(REPLACED_DIR)?.into_iter().filter(|n| stamped(n).is_some()).collect();
+        names.sort_by(|a, b| b.cmp(a)); // the newest first
+        let (mut total, mut result) = (0, Ok(()));
+        for (i, name) in names.iter().enumerate() {
+            let path = inside(REPLACED_DIR, name);
+            if total <= max && i < count {
+                total += self.size_of(&path).unwrap_or(0);
+            }
+            if total > max || i >= count {
+                result = self.root.remove_all(path).and(result);
+            }
+        }
+        result
+    }
+
+    fn size_of(&self, dir: &str) -> io::Result<u64> {
+        let mut total = 0;
+        for entry in self.root.read_dir(dir)? {
+            let path = inside(dir, &entry.name.to_string_lossy());
+            total += match entry.kind {
+                Kind::Dir => self.size_of(&path)?,
+                Kind::File => self.root.lstat(&path)?.size.unsigned_abs(),
+                Kind::Other => 0,
+            };
+        }
+        Ok(total)
+    }
+
+    /// The names of what is in the trash or among the replaced versions.
+    fn kept(&self, dir: &str) -> io::Result<Vec<String>> {
+        Ok(self.root.read_dir(dir)?.into_iter().filter_map(|e| e.name.into_string().ok()).collect())
     }
 }
 
@@ -337,6 +397,11 @@ pub fn now() -> i64 {
 
 fn local_now() -> OffsetDateTime {
     OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc())
+}
+
+/// When something went into the trash. `None` if the program didn't put it there.
+fn stamped(name: &str) -> Option<PrimitiveDateTime> {
+    PrimitiveDateTime::parse(name.get(..STAMP_LEN)?, TRASH_STAMP).ok()
 }
 
 fn stamp(at: OffsetDateTime) -> String {
@@ -431,7 +496,7 @@ mod tests {
         let f = open(&dir);
         for (i, days) in [40, 2].into_iter().enumerate() {
             fs::write(dir.join("x.txt"), i.to_string()).unwrap();
-            f.to_trash_at("x.txt", local_now() - time::Duration::days(days)).unwrap();
+            f.keep_in(TRASH_DIR, "x.txt", local_now() - time::Duration::days(days)).unwrap();
         }
         fs::create_dir(dir.join(TRASH_DIR).join("something of mine")).unwrap();
         f.purge_trash(30).unwrap();
@@ -441,6 +506,27 @@ mod tests {
         assert_eq!(fs::read_to_string(dir.join(TRASH_DIR).join(&left[0]).join("x.txt")).unwrap(), "1");
         assert_eq!(left[1], "something of mine", "deleted something the program didn't put there");
         f.purge_trash(u32::MAX).unwrap();
+    }
+
+    #[test]
+    fn replaced_versions_have_a_limit() {
+        let dir = rustbox_testutil::dir();
+        let f = open(&dir);
+        let mut kept = Vec::new();
+        for days in [1, 3, 2, 4] {
+            fs::create_dir_all(dir.join("a")).unwrap();
+            fs::write(dir.join("a/x.txt"), "x".repeat(100)).unwrap();
+            kept.push(f.keep_in(REPLACED_DIR, "a/x.txt", local_now() - time::Duration::days(days)).unwrap());
+        }
+        let left = || kept.iter().map(|p| dir.join(p).exists()).collect::<Vec<_>>();
+        f.trim_replaced().unwrap();
+        assert_eq!(left(), [true; 4]);
+        f.trim_replaced_to(300, 9).unwrap();
+        assert_eq!(left(), [true, true, true, false]);
+        f.trim_replaced_to(1000, 2).unwrap();
+        assert_eq!(left(), [true, false, true, false]);
+        f.trim_replaced_to(50, 9).unwrap();
+        assert_eq!(left(), [false; 4]);
     }
 
     #[test]

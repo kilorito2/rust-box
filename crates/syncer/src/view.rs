@@ -188,7 +188,7 @@ impl View {
         let base = versions.iter().map(|e| e.version).max().unwrap_or(0);
         // New mtime: restoring is a change made today, and programs notice it that way.
         let mtime = OffsetDateTime::now_utc().unix_timestamp_nanos().try_into().unwrap_or(0);
-        let file = Cached { found: Found { path: old.path.clone(), is_dir: false, size: old.size, mtime }, hash: old.sha256.clone() };
+        let file = Cached { found: Found { path: old.path.clone(), is_dir: false, size: old.size, mtime }, hash: old.sha256.clone(), cuts: None };
         match self.remote.put(base, &file).await {
             Err(e) if e.has_code(code::FOLDER_MISSING) => {}
             result => return result,
@@ -203,7 +203,7 @@ impl View {
                 Slot::Vacant(_) => 0,
             };
             let found = Found { path: folder.to_owned(), is_dir: true, ..Found::default() };
-            self.remote.put(base, &Cached { found, hash: DIR_HASH.into() }).await?;
+            self.remote.put(base, &Cached { found, hash: DIR_HASH.into(), cuts: None }).await?;
         }
         drop(catalog);
         self.remote.put(base, &file).await

@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, DirBuilder, DirBuilderExt, FileType, MetadataExt, OpenOptions, OpenOptionsExt};
 
-use super::{Entry, Kind, Meta, unix_nanos};
+use super::{Entry, Kind, Meta, Stamp, unix_nanos};
 
 pub struct Root {
     dir: Dir,
@@ -25,6 +25,11 @@ impl Root {
         self.dir.open(p).map(cap_std::fs::File::into_std)
     }
 
+    /// Opens a file as long as nobody is writing to it, where that can be known.
+    pub fn open_quiet(&self, p: &str) -> io::Result<File> {
+        self.open_file(p)
+    }
+
     /// Creates a file that must not exist.
     pub fn create_new(&self, p: &str) -> io::Result<File> {
         self.dir.open_with(p, OpenOptions::new().write(true).create_new(true).mode(0o644)).map(cap_std::fs::File::into_std)
@@ -37,7 +42,9 @@ impl Root {
 
     /// Lists a folder; "." is the root.
     pub fn read_dir(&self, p: impl AsRef<OsStr>) -> io::Result<Vec<Entry>> {
-        let entry = |e: io::Result<cap_std::fs::DirEntry>| e.and_then(|e| Ok(Entry { name: e.file_name(), kind: kind(e.file_type()?), system_link: false }));
+        let entry = |e: io::Result<cap_std::fs::DirEntry>| {
+            e.and_then(|e| Ok(Entry { name: e.file_name(), kind: kind(e.file_type()?), system_link: false, seen: None }))
+        };
         self.dir.read_dir(p.as_ref())?.map(entry).collect()
     }
 
@@ -90,6 +97,13 @@ impl Root {
         let (a, b) = (self.dir.symlink_metadata(a)?, self.dir.symlink_metadata(b)?);
         Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
     }
+}
+
+pub fn stamp(file: &File) -> io::Result<Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    let info = file.metadata()?;
+    let changed = i128::from(info.ctime()) * 1_000_000_000 + i128::from(info.ctime_nsec());
+    Ok(Stamp { size: info.len() as i64, mtime: unix_nanos(info.modified()?), changed })
 }
 
 fn kind(t: FileType) -> Kind {

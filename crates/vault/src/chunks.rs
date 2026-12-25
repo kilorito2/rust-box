@@ -21,7 +21,7 @@ pub type Name = [u8; 32];
 
 /// Decides where contents are cut, and names the chunks. Both ends of a transfer have to
 /// do it the same way to find out what the other one already has.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Cutter {
     /// Makes where contents are cut depend on the key: otherwise the sizes of the chunks
     /// would be enough to recognize a known file.
@@ -63,6 +63,11 @@ pub struct Cutting {
 impl Cutting {
     pub fn new(cutter: &Cutter) -> Self {
         Self { seed: cutter.seed, waiting: Vec::new() }
+    }
+
+    /// How much hasn't been cut yet.
+    pub fn waiting(&self) -> usize {
+        self.waiting.len()
     }
 
     /// Takes in more data and hands over the chunks it completes.

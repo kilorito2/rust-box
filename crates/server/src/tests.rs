@@ -27,8 +27,6 @@ struct Fixture {
     dir: TestDir,
 }
 
-/// What encrypting adds to a content of a single chunk.
-
 fn start() -> Fixture {
     start_as(false)
 }

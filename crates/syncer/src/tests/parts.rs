@@ -131,7 +131,8 @@ async fn whatever_goes_wrong_ends_in_the_right_content() {
             }
         });
         b.sync().await;
-        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        // With the list the server gives, and with the one from reading the file.
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
         assert!(read(&b, "big.bin") == data && b.problems().is_empty());
         assert_eq!(b.temporaries(), 0);
     }
@@ -372,4 +373,112 @@ fn random_operations_end_to_end() {
             });
         }
     });
+}
+
+/// Replacing a file reads it only once if the server still has its version, and what is
+/// replaced goes neither to the trash nor over what somebody just wrote.
+#[tokio::test]
+async fn replaced_files() {
+    for sealed in [false, true] {
+        let (c, mut a, mut b) = pair(sealed).await;
+        let mut data = noise(12 * MB);
+        a.write("big.bin", &data);
+        a.write("small.txt", "one");
+        sync_all(&mut [&mut a, &mut b]).await;
+        let first = data.clone();
+        let whole = Arc::new(AtomicUsize::new(0));
+        let count = whole.clone();
+        c.intercept(move |server, req| {
+            // Without `version=`, it's asking for the new one; the first try has to be enough.
+            let query = req.uri().query().unwrap_or_default().to_owned();
+            if req.method() == Method::GET && req.uri().path() == route::CONTENT && !query.contains("version=") && query.contains("big") {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            async move { Some(server.handle(req).await) }
+        });
+        // Something moved from the end to the beginning, something new and something gone.
+        data.rotate_right(4 * MB);
+        data[6 * MB] ^= 1;
+        data.truncate(11 * MB);
+        a.write("big.bin", &data);
+        a.write("small.txt", "two");
+        sync_all(&mut [&mut a, &mut b]).await;
+        assert!(read(&b, "big.bin") == data);
+        if !sealed {
+            assert_eq!(whole.load(Ordering::SeqCst), 1);
+        }
+        let kept = b.replaced();
+        assert_eq!(kept.len(), 2, "{sealed}");
+        assert!(kept.contains(&b"one".to_vec()) && kept.contains(&first));
+        assert_eq!(fs::read_dir(b.full(crate::files::TRASH_DIR)).unwrap().count(), 0);
+
+        // The server forgot the earlier version: it reads the file to find out.
+        c.store(|m| m.purge_older(time::OffsetDateTime::now_utc() + time::Duration::DAY).unwrap());
+        c.behave();
+        for i in 1..3 {
+            data[i * MB] ^= 1;
+            a.write("big.bin", &data);
+            a.sync().await;
+            c.store(|m| m.purge_older(time::OffsetDateTime::now_utc() + time::Duration::DAY).unwrap());
+            b.sync().await;
+            assert!(read(&b, "big.bin") == data && b.problems().is_empty());
+        }
+    }
+}
+
+/// Somebody writes to the file while the next version is on its way.
+#[tokio::test]
+async fn an_edit_in_the_last_moment_is_kept() {
+    for sealed in [false, true] {
+        for same_time in [false, true] {
+            let (c, mut a, mut b) = pair(sealed).await;
+            let mut data = noise(12 * MB);
+            a.write("big.bin", &data);
+            sync_all(&mut [&mut a, &mut b]).await;
+            let mut mine = data.clone();
+            data[MB] ^= 1;
+            a.write("big.bin", &data);
+            a.sync().await;
+            mine[9 * MB] ^= 1;
+            let (path, edit) = (b.full("big.bin"), mine.clone());
+            let once = Arc::new(AtomicBool::new(true));
+            c.intercept(move |server, req| {
+                // By then the old file is being read, or was already.
+                if req.method() == Method::POST && req.uri().path() == route::CHUNKS && once.swap(false, Ordering::SeqCst) {
+                    let before = fs::metadata(&path).unwrap().modified().unwrap();
+                    let mut file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+                    std::io::Write::write_all(&mut file, &edit).unwrap();
+                    if same_time {
+                        file.set_modified(before).unwrap(); // some programs do that
+                    }
+                }
+                async move { Some(server.handle(req).await) }
+            });
+            sync_all(&mut [&mut b, &mut a]).await;
+            for p in [&a, &b] {
+                assert!(read(p, "big.bin") == data, "{sealed} {same_time}");
+                let copies: Vec<_> =
+                    fs::read_dir(&*p.dir).unwrap().map(|e| e.unwrap()).filter(|e| e.file_name().to_string_lossy().contains("(conflict")).collect();
+                assert_eq!(copies.len(), 1, "{sealed} {same_time}");
+                assert!(fs::read(copies[0].path()).unwrap() == mine);
+            }
+        }
+    }
+}
+
+/// A file too large to leave a copy behind with each change.
+#[tokio::test]
+async fn very_large_replaced_files_are_not_kept() {
+    let (_c, mut a, mut b) = pair(false).await;
+    let mut data = noise(MB).repeat(24);
+    a.write("big.bin", &data);
+    sync_all(&mut [&mut a, &mut b]).await;
+    data[12 * MB] ^= 1;
+    a.write("big.bin", &data);
+    sync_all(&mut [&mut a, &mut b]).await;
+    assert!(read(&b, "big.bin") == data);
+    assert_eq!(b.replaced().len(), 0);
+    a.rm("big.bin");
+    sync_all(&mut [&mut a, &mut b]).await;
+    assert_eq!(fs::read_dir(b.full(crate::files::TRASH_DIR)).unwrap().count(), 1, "what is deleted is always kept");
 }

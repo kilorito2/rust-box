@@ -27,16 +27,16 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileDispositionInfo,
-    FileDispositionInfoEx, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, SYNCHRONIZE,
-    SetFileInformationByHandle,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo,
+    FileDispositionInfo, FileDispositionInfoEx, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    SYNCHRONIZE, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-use super::{Entry, Kind, Meta, unix_nanos};
+use super::{Entry, Kind, Meta, Stamp, unix_nanos};
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 /// Tags of links to another file or folder.
@@ -54,14 +54,17 @@ struct How {
     access: u32,
     options: u32,
     create: bool,
+    share: u32,
 }
 
 /// Whatever has that name, even a link.
 const fn itself(access: u32) -> How {
-    How { access, options: FILE_OPEN_REPARSE_POINT, create: false }
+    How { access, options: FILE_OPEN_REPARSE_POINT, create: false, share: SHARE_ALL }
 }
 
-const DIR: How = How { access: FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, options: FILE_DIRECTORY_FILE, create: false };
+const DIR: How = How { access: FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES, options: FILE_DIRECTORY_FILE, create: false, share: SHARE_ALL };
+
+const READ: How = How { access: FILE_GENERIC_READ, options: FILE_NON_DIRECTORY_FILE, create: false, share: SHARE_ALL };
 
 impl Root {
     pub fn open(dir: &Path) -> io::Result<Root> {
@@ -74,12 +77,26 @@ impl Root {
 
     /// Opens a file for reading.
     pub fn open_file(&self, p: &str) -> io::Result<File> {
-        self.at(p, How { access: FILE_GENERIC_READ, options: FILE_NON_DIRECTORY_FILE, create: false })
+        self.at(p, READ)
+    }
+
+    /// Opens a file as long as nobody is writing to it, and keeps it that way until it's
+    /// closed. It can still be moved or deleted.
+    pub fn open_quiet(&self, p: &str) -> io::Result<File> {
+        self.at(p, How { share: FILE_SHARE_READ | FILE_SHARE_DELETE, ..READ })
     }
 
     /// Creates a file that must not exist.
     pub fn create_new(&self, p: &str) -> io::Result<File> {
-        self.at(p, How { access: FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES, options: FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT, create: true })
+        self.at(
+            p,
+            How {
+                access: FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                options: FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT,
+                create: true,
+                share: SHARE_ALL,
+            },
+        )
     }
 
     pub fn lstat(&self, p: impl AsRef<OsStr>) -> io::Result<Meta> {
@@ -99,7 +116,7 @@ impl Root {
     }
 
     pub(super) fn mkdir(&self, p: &str, _private: bool) -> io::Result<()> {
-        self.at(p, How { access: FILE_READ_ATTRIBUTES, options: FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT, create: true }).map(drop)
+        self.at(p, How { access: FILE_READ_ATTRIBUTES, options: FILE_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT, create: true, share: SHARE_ALL }).map(drop)
     }
 
     /// Removes a file, a link or an empty folder, even if it's open or read-only.
@@ -269,7 +286,7 @@ fn open(dir: &File, name: &[u16], how: How, attributes: u32) -> Result<File, NTS
             &mut status,
             std::ptr::null(),
             FILE_ATTRIBUTE_NORMAL,
-            SHARE_ALL,
+            how.share,
             if how.create { FILE_CREATE } else { FILE_OPEN },
             how.options | FILE_SYNCHRONOUS_IO_NONALERT | FILE_OPEN_FOR_BACKUP_INTENT,
             std::ptr::null(),
@@ -304,6 +321,21 @@ fn reparse_tag(file: &File) -> io::Result<u32> {
         GetFileInformationByHandleEx(file.as_raw_handle(), FileAttributeTagInfo, (&raw mut info).cast(), size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32)
     };
     if ok == 0 { Err(io::Error::last_os_error()) } else { Ok(info.ReparseTag) }
+}
+
+pub fn stamp(file: &File) -> io::Result<Stamp> {
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: `info` is the structure of that class and its size is the real one.
+    let ok = unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), FileBasicInfo, (&raw mut info).cast(), size_of::<FILE_BASIC_INFO>() as u32) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(Stamp { size: file.metadata()?.len() as i64, mtime: info.LastWriteTime, changed: info.ChangeTime.into() })
+}
+
+/// From the time Windows uses: tenths of a microsecond since 1601.
+fn from_windows(t: i64) -> i64 {
+    t.saturating_sub(116_444_736_000_000_000).saturating_mul(100)
 }
 
 /// Volume and number of the file.
@@ -350,6 +382,7 @@ fn list(dir: &File) -> io::Result<Vec<Entry>> {
 /// Reads a chain of `FILE_FULL_DIR_INFO`.
 fn parse(mut bytes: &[u8], out: &mut Vec<Entry>) {
     let number = |bytes: &[u8], at: usize| bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes);
+    let long = |bytes: &[u8], at: usize| bytes.get(at..at + 8).and_then(|b| b.try_into().ok()).map(i64::from_le_bytes);
     loop {
         let Some(attributes) = number(bytes, offset_of!(FILE_FULL_DIR_INFO, FileAttributes)) else { return };
         let Some(tag) = number(bytes, offset_of!(FILE_FULL_DIR_INFO, EaSize)) else { return }; // that's what it holds in links
@@ -360,7 +393,13 @@ fn parse(mut bytes: &[u8], out: &mut Vec<Entry>) {
         if name != "." && name != ".." {
             const HIDDEN_SYSTEM: u32 = FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM;
             let kind = kind(attributes, tag);
-            out.push(Entry { name, kind, system_link: kind == Kind::Other && attributes & HIDDEN_SYSTEM == HIDDEN_SYSTEM });
+            let seen = long(bytes, offset_of!(FILE_FULL_DIR_INFO, EndOfFile)).zip(long(bytes, offset_of!(FILE_FULL_DIR_INFO, LastWriteTime)));
+            out.push(Entry {
+                name,
+                kind,
+                system_link: kind == Kind::Other && attributes & HIDDEN_SYSTEM == HIDDEN_SYSTEM,
+                seen: seen.filter(|_| kind == Kind::File && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0).map(|(size, t)| (size, from_windows(t))),
+            });
         }
         let next = number(bytes, 0).unwrap_or(0) as usize;
         match bytes.get(next..) {
@@ -385,7 +424,7 @@ mod tests {
         link_dir(&outside, &dir.join("a").join("link"));
         let root = Root::open(&dir).unwrap();
         let old = |p: &str, how| root.at_old(&native(p.as_ref()).unwrap(), how);
-        let read = How { access: FILE_GENERIC_READ, options: FILE_NON_DIRECTORY_FILE, create: false };
+        let read = READ;
         assert_eq!(old("a/b/c.txt", read).unwrap().metadata().unwrap().len(), 1);
         old("a/b", DIR).unwrap();
         old("a/link", itself(FILE_READ_ATTRIBUTES)).unwrap();
