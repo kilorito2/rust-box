@@ -45,7 +45,7 @@ impl From<storage::Error> for Fail {
                 tracing::error!("disk full");
                 (StatusCode::INSUFFICIENT_STORAGE, code::NO_SPACE)
             }
-            storage::Error::NotFound | storage::Error::Other(_) => return Self::Internal(err.into()),
+            storage::Error::NotFound | storage::Error::WrongKey | storage::Error::Other(_) => return Self::Internal(err.into()),
         };
         Self::Known(status, code, err.to_string())
     }

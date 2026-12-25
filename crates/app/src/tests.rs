@@ -230,7 +230,7 @@ fn whole_product() {
     b.refuse("/api/trash/empty", json!({ "all": true }), "stores the files");
     a.refuse("/api/trash/empty", json!({}), "file is missing");
     let freed = a.post("/api/trash/empty", json!({ "all": true }));
-    assert_eq!(freed["freedBytes"], 6, "\"one\" and \"two\"");
+    assert_eq!(freed["freedBytes"], 64, "\"one\" and \"two\"");
 
     // Pause.
     b.post("/api/pause", json!({ "paused": true }));

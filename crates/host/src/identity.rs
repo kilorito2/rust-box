@@ -43,15 +43,15 @@ fn create() -> anyhow::Result<String> {
 }
 
 /// Temporary file and rename: a half-written identity would lock every device out.
-fn save(file: &Path, pem: &[u8]) -> io::Result<()> {
-    let tmp = file.with_extension("pem.tmp");
+pub(crate) fn save(file: &Path, data: &[u8]) -> io::Result<()> {
+    let tmp = file.with_added_extension("tmp");
     let _ = fs::remove_file(&tmp); // left by a write that was cut short
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut out = options.open(&tmp)?;
-    out.write_all(pem)?;
+    out.write_all(data)?;
     out.sync_all()?;
     drop(out);
     fs::rename(&tmp, file)?;

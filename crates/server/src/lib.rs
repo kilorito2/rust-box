@@ -9,7 +9,6 @@ mod tests;
 pub use body::Body;
 
 use std::collections::HashMap;
-use std::fs::File;
 use std::future;
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -27,7 +26,7 @@ use hyper::http::request::Parts;
 use hyper::{Method, Request, Response, StatusCode};
 use rustbox_api::{Device, Entry, FileList, PairRequest, PairResponse, code, header, route, valid_client_name, valid_sha256};
 use rustbox_meta::{Store, Write};
-use rustbox_storage::Disk;
+use rustbox_storage::{Content, Disk};
 use serde::Serialize;
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot};
@@ -236,7 +235,7 @@ impl Server {
     }
 
     /// The current version, or an earlier one with `?version=`, and its content.
-    fn find(&self, query: &Query) -> Result<(Entry, File), Fail> {
+    fn find(&self, query: &Query) -> Result<(Entry, Content), Fail> {
         let (path, version) = (query.path()?, query.number("version")?);
         let entry = if version > 0 { self.meta.get_version(&path, version)? } else { self.meta.get(&path)? };
         if entry.is_dir || (version == 0 && entry.deleted) {
@@ -353,34 +352,32 @@ impl Server {
     /// Removes the contents no version uses, after emptying the trash or expiring the
     /// history. Returns how much space it freed. It blocks.
     pub fn collect(&self) -> anyhow::Result<u64> {
-        let (mut freed, mut after) = (0, String::new());
+        let mut after = String::new();
         loop {
             let list = self.meta.garbage(&after, GARBAGE_PAGE)?;
-            let Some(last) = list.last() else { return Ok(freed) };
+            let Some(last) = list.last() else { break };
             for sha in &list {
-                freed += self.collect_one(sha)?;
+                self.collect_one(sha)?;
             }
             after.clone_from(last);
         }
+        Ok(self.disk.tidy()?)
     }
 
-    fn collect_one(&self, sha: &str) -> anyhow::Result<u64> {
+    fn collect_one(&self, sha: &str) -> anyhow::Result<()> {
         // While the lock is held no upload can start depending on `sha` between the check
         // and the removal.
         let busy = lock(&self.busy);
         if busy.contains_key(sha) {
-            return Ok(0); // the next cleanup will look at it again
+            return Ok(()); // the next cleanup will look at it again
         }
-        let mut freed = 0;
-        if !self.meta.in_use(sha)? {
-            freed = self.disk.has(sha)?.unwrap_or(0);
-            if let Err(err) = self.disk.delete(sha) {
-                tracing::warn!(sha256 = sha, %err, "couldn't free a content, will retry in the next cleanup");
-                return Ok(0);
-            }
+        if !self.meta.in_use(sha)?
+            && let Err(err) = self.disk.delete(sha)
+        {
+            tracing::warn!(sha256 = sha, %err, "couldn't free a content, will retry in the next cleanup");
+            return Ok(());
         }
-        self.meta.collected(sha)?;
-        Ok(freed)
+        Ok(self.meta.collected(sha)?)
     }
 }
 
@@ -414,7 +411,7 @@ impl Drop for Hold<'_> {
     }
 }
 
-fn download(entry: &Entry, file: File) -> Reply {
+fn download(entry: &Entry, file: Content) -> Reply {
     let size = u64::try_from(entry.size).unwrap_or(0);
     let res = Response::builder()
         .header("content-type", "application/octet-stream")

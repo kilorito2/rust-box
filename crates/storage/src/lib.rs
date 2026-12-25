@@ -1,8 +1,12 @@
-//! Keeps file contents, identified by their hash. Every operation blocks.
+//! Keeps file contents, identified by their hash. Each one is cut into chunks, which are
+//! compressed, encrypted and stored only once. Every operation blocks.
 
 mod disk;
+mod index;
+mod key;
 
-pub use disk::{Disk, Upload};
+pub use disk::{Content, Disk, Upload};
+pub use key::{BadKey, Key};
 
 use std::io;
 
@@ -15,6 +19,8 @@ pub enum Error {
     NotFound,
     #[error("the server's disk is full")]
     NoSpace,
+    #[error("the key doesn't open this store")]
+    WrongKey,
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
@@ -50,5 +56,14 @@ mod tests {
             }
             assert!(matches!(io::Error::from_raw_os_error(other).into(), Error::Other(_)));
         }
+    }
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(err: rusqlite::Error) -> Self {
+        if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+            return Self::NoSpace;
+        }
+        Self::Other(err.into())
     }
 }

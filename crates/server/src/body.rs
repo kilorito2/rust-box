@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::io::{self, Read};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
@@ -10,6 +9,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::{Body as HttpBody, Frame, Incoming, SizeHint};
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE, EXPECT, HeaderMap, HeaderValue};
 use hyper::{Response, StatusCode};
+use rustbox_storage::Content;
 use serde::Serialize;
 use tokio::task::{JoinHandle, spawn_blocking};
 use tokio::time::{Sleep, sleep};
@@ -49,20 +49,20 @@ pub fn json(status: StatusCode, v: &impl Serialize) -> serde_json::Result<Respon
     Ok(whole(status, "application/json; charset=utf-8", data.into()))
 }
 
-/// Sends the first `size` bytes of a file. While one piece travels it reads the next.
-pub fn file(file: File, size: u64) -> Body {
+/// Sends the first `size` bytes of a content. While one piece travels it reads the next.
+pub fn file(file: Content, size: u64) -> Body {
     FileBody { left: size, reading: (size > 0).then(|| read(file, size)) }.boxed_unsync()
 }
 
 struct FileBody {
     left: u64,
-    reading: Option<JoinHandle<io::Result<(Bytes, File)>>>,
+    reading: Option<JoinHandle<io::Result<(Bytes, Content)>>>,
 }
 
-fn read(file: File, left: u64) -> JoinHandle<io::Result<(Bytes, File)>> {
+fn read(mut file: Content, left: u64) -> JoinHandle<io::Result<(Bytes, Content)>> {
     spawn_blocking(move || {
         let mut data = Vec::with_capacity(left.min(CHUNK) as usize);
-        (&file).take(left.min(CHUNK)).read_to_end(&mut data)?;
+        (&mut file).take(left.min(CHUNK)).read_to_end(&mut data)?;
         if data.is_empty() {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the content is shorter than recorded"));
         }

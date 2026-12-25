@@ -2,6 +2,7 @@
 //! cleanup.
 
 mod identity;
+mod key;
 mod net;
 #[cfg(test)]
 mod tests;
@@ -17,7 +18,7 @@ use rustbox_api::{Fingerprint, Invite, valid_host};
 use rustbox_lock::Lock;
 use rustbox_meta::Store;
 use rustbox_server::Server;
-use rustbox_storage::Disk;
+use rustbox_storage::{Disk, Key};
 use rustls::ServerConfig;
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
@@ -26,6 +27,8 @@ use tokio::time::{sleep, timeout};
 
 use crate::identity::identity;
 use crate::net::{Handler, Listening};
+
+pub use crate::key::NeedsRecovery;
 
 /// The port servers listen on.
 pub const DEFAULT_PORT: u16 = 47600;
@@ -38,12 +41,23 @@ pub const INVITE_TTL: Duration = Duration::from_secs(60 * 60);
 const RELEASE_CHECK: Duration = Duration::from_millis(10);
 const RELEASE_LIMIT: Duration = Duration::from_secs(60);
 
+/// Creates the folder if needed and makes sure nobody else is using it.
+fn lock(dir: &Path) -> anyhow::Result<Lock> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)?;
+    Ok(rustbox_lock::acquire(&dir.join("server.lock"))?)
+}
+
 /// An open server. Dropping it stops serving; [`Host::close`] also waits for it.
 pub struct Host {
     pub meta: Arc<Store>,
     pub server: Arc<Server>,
     tls: Arc<ServerConfig>,
     fingerprint: Fingerprint,
+    key: Key,
     listening: Mutex<Option<Listening>>,
     port: AtomicU16,
     /// Prevents two cleanups at once.
@@ -54,25 +68,41 @@ pub struct Host {
 
 impl Host {
     /// Opens the data. Fails with [`rustbox_lock::Error::Held`] among its causes if
-    /// another server is using it.
+    /// another server is using it, and with [`NeedsRecovery`] if the key is missing.
     pub async fn open(dir: &Path) -> anyhow::Result<Host> {
         let dir = dir.to_owned();
         spawn_blocking(move || Host::open_now(&dir)).await?
     }
 
     fn open_now(dir: &Path) -> anyhow::Result<Host> {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(dir)?;
-        let lock = rustbox_lock::acquire(&dir.join("server.lock"))?;
+        let lock = lock(dir)?;
         let (tls, fingerprint) = identity(dir).context("read the server identity")?;
         let meta = Arc::new(Store::open(&dir.join("rustbox.db")).context("open the database")?);
-        let disk = Disk::new(&dir.join("blobs")).context("open the store")?;
+        let key = key::load(dir)?;
+        let disk = match Disk::new(&dir.join("blobs"), &key) {
+            Err(rustbox_storage::Error::WrongKey) => return Err(NeedsRecovery.into()),
+            disk => disk.context("open the store")?,
+        };
         let server = Server::new(meta.clone(), disk);
         let data = DataLock { lock: Some(lock), meta: Arc::downgrade(&meta), server: Arc::downgrade(&server) };
-        Ok(Host { meta, server, tls, fingerprint, listening: Mutex::default(), port: AtomicU16::new(0), cleaning: Arc::default(), data })
+        Ok(Host { meta, server, tls, fingerprint, key, listening: Mutex::default(), port: AtomicU16::new(0), cleaning: Arc::default(), data })
+    }
+
+    /// Goes back to opening the data on this computer with its recovery key. It changes
+    /// nothing if the key is another one.
+    pub async fn recover(dir: &Path, key: Key) -> anyhow::Result<()> {
+        let dir = dir.to_owned();
+        let work = move || {
+            let _lock = lock(&dir)?;
+            Disk::new(&dir.join("blobs"), &key)?;
+            key::store(&dir, &key)
+        };
+        spawn_blocking(work).await?
+    }
+
+    /// What has to be written down to be able to open the history on another computer.
+    pub fn recovery_key(&self) -> String {
+        self.key.recovery_text()
     }
 
     /// How devices recognize this server, in hexadecimal.

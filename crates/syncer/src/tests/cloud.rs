@@ -21,7 +21,7 @@ use hyper_util::rt::TokioIo;
 use rustbox_api::META_DIR;
 use rustbox_meta::Store;
 use rustbox_server::{Body, Server};
-use rustbox_storage::Disk;
+use rustbox_storage::{Disk, Key};
 use rustbox_testutil::TestDir;
 use tokio::net::TcpListener;
 use tokio::time::sleep;
@@ -38,6 +38,7 @@ type Intercept = Arc<dyn Fn(Arc<Server>, Request<Incoming>) -> Answer + Send + S
 struct Behavior {
     server: Option<Arc<Server>>,
     store: Option<Arc<Store>>,
+    disk: Option<Disk>,
     /// Answers the requests instead of the server.
     intercept: Option<Intercept>,
 }
@@ -80,16 +81,17 @@ impl Cloud {
 
     pub fn start(&self, db: &str) {
         let store = Arc::new(Store::open(&self.dir.join(db)).unwrap());
-        let server = Server::new(store.clone(), Disk::new(&self.dir.join("blobs")).unwrap());
+        let disk = Disk::new(&self.dir.join("blobs"), &Key::from_bytes([7; 32])).unwrap();
+        let server = Server::new(store.clone(), disk.clone());
         let mut b = self.behavior.lock().unwrap();
-        (b.server, b.store) = (Some(server), Some(store));
+        (b.server, b.store, b.disk) = (Some(server), Some(store), Some(disk));
     }
 
     /// Simulates a server that is down, and waits until it lets go of its files.
     pub async fn stop(&self) {
         let left: Weak<Store> = {
             let mut b = self.behavior.lock().unwrap();
-            b.server = None;
+            (b.server, b.disk) = (None, None);
             b.store.take().as_ref().map(Arc::downgrade).unwrap()
         };
         while left.upgrade().is_some() {
@@ -123,7 +125,8 @@ impl Cloud {
     /// Whether the server has that content.
     pub fn has(&self, data: &[u8]) -> bool {
         let sha = crate::files::sha256(data);
-        self.dir.join("blobs").join(&sha[..2]).join(&sha).exists()
+        let disk = self.behavior.lock().unwrap().disk.clone().expect("the server is down");
+        disk.has(&sha).unwrap().is_some()
     }
 
     fn latest_seq(&self) -> i64 {

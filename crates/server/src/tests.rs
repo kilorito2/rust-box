@@ -7,6 +7,7 @@ use hyper::header::{CONNECTION, HeaderMap};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use rustbox_api::{Status, query};
+use rustbox_storage::Key;
 use rustbox_testutil::TestDir;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,11 +27,14 @@ struct Fixture {
     dir: TestDir,
 }
 
+/// What encrypting adds to a content of a single chunk.
+const SEALED: u64 = 29;
+
 fn start() -> Fixture {
     let dir = rustbox_testutil::dir();
     let meta = Store::open(&dir.join("m.db")).unwrap();
     let (_, token) = meta.add_device("pc1").unwrap();
-    let s = Server::new(Arc::new(meta), Disk::new(&dir.join("blobs")).unwrap());
+    let s = Server::new(Arc::new(meta), Disk::new(&dir.join("blobs"), &Key::random()).unwrap());
     let rt = Runtime::new().unwrap();
     let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
     let addr = listener.local_addr().unwrap();
@@ -251,7 +255,7 @@ fn link_restore_and_collect() {
     assert_eq!(t.s.collect().unwrap(), 0, "cleaned up something in use");
     drop(hold);
     assert!(lock(&t.s.busy).is_empty());
-    assert_eq!(t.s.collect().unwrap(), 5);
+    assert_eq!(t.s.collect().unwrap(), 5 + SEALED);
     assert_eq!(t.s.collect().unwrap(), 0);
     restore(&[c, ("version", "2")]).expect(404, code::NOT_FOUND);
     t.get(route::CONTENT, &[a, ("version", "2")]).expect(200, "two"); // old versions are still there
@@ -342,7 +346,7 @@ fn losing_upload_leaves_nothing() {
         if used_elsewhere {
             t.put(&[("path", "other")], loser).expect(200, "");
         }
-        assert_eq!(t.s.collect().unwrap(), if used_elsewhere { 0 } else { 6 });
+        assert_eq!(t.s.collect().unwrap(), if used_elsewhere { 0 } else { 6 + SEALED });
         assert_eq!(t.s.disk.has(&sum(loser)).unwrap(), used_elsewhere.then_some(6));
         assert!(t.s.meta.garbage("", 10).unwrap().is_empty());
         t.get(route::CONTENT, &[("path", path)]).expect(200, winner);
@@ -441,8 +445,8 @@ fn expect_continue() {
 fn missing_content() {
     let t = start();
     t.put(&[("path", "a")], "hello").expect(200, "");
-    let hash = sum("hello");
-    let file = t.dir.join("blobs").join(&hash[..2]).join(&hash);
+    let folder = fs::read_dir(t.dir.join("blobs").join("packs")).unwrap().next().unwrap().unwrap().path();
+    let file = fs::read_dir(folder).unwrap().next().unwrap().unwrap().path();
     fs::write(&file, "he").unwrap(); // damaged: the size falls short, so it can't pass for good
     t.rt.block_on(async {
         let mut stream = t.raw("GET", "a", "connection: close\r\n").await;
@@ -452,6 +456,8 @@ fn missing_content() {
     });
     fs::remove_file(file).unwrap();
     t.get(route::CONTENT, &[("path", "a")]).expect(500, "the server couldn't read the content");
+    t.put(&[("path", "b")], "hello").expect(200, "");
+    t.get(route::CONTENT, &[("path", "a")]).expect(200, "hello"); // sending it again repaired it
 }
 
 #[test]

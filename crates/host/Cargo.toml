@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 anyhow = "1.0.105"
+data-encoding = "2.11.1"
 hyper = { version = "1.13.1", features = ["full"] }
 hyper-util = { version = "0.1.22", features = ["full"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
@@ -18,10 +19,14 @@ rustbox-server = { path = "../server" }
 rustbox-storage = { path = "../storage" }
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 socket2 = "0.6"
+thiserror = "2.0.24"
 time = "0.3.55"
 tokio = { version = "1.55.0", features = ["full"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 tracing = "0.1.45"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [dev-dependencies]
 bytes = "1"
