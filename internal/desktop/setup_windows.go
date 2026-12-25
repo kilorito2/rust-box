@@ -311,9 +311,10 @@ const (
 
 var (
 	setupMu     sync.Mutex
-	setup       *setupWindow // the open window; there is only one at a time
-	setupHidden bool         // in tests: outside the screen
-	setupThread = func() {}  // in tests: what the program's manifest would do
+	setup       *setupWindow            // the open window; there is only one at a time
+	setupHidden bool                    // in tests: outside the screen
+	setupThread = func() {}             // in tests: what the program's manifest would do
+	setupOpened = func(*setupWindow) {} // and for tests to reach the window
 )
 
 var setupClass = sync.OnceValue(func() *uint16 {
@@ -393,6 +394,7 @@ func (w *setupWindow) open() bool {
 	}
 	_, _, _ = procSetFocus.Call(w.mainButton)
 	w.animate()
+	setupOpened(w)
 	return true
 }
 

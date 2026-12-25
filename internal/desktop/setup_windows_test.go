@@ -15,6 +15,10 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// shown is the last window that opened. The test runs on another thread, so it only
+// touches what doesn't change afterwards.
+var shown atomic.Pointer[setupWindow]
+
 // asProgram gives the test what the program gets from its manifest: today's controls
 // and the real size of the screen.
 func asProgram(t *testing.T) {
@@ -45,7 +49,8 @@ func asProgram(t *testing.T) {
 		perMonitor := -4
 		_, _, _ = user32.NewProc("SetThreadDpiAwarenessContext").Call(uintptr(perMonitor))
 	}
-	t.Cleanup(func() { setupHidden, setupThread = false, func() {} })
+	setupOpened = shown.Store
+	t.Cleanup(func() { setupHidden, setupThread, setupOpened = false, func() {}, func(*setupWindow) {} })
 }
 
 // photo saves what a window looks like in the folder RUSTBOX_PHOTOS points to.
@@ -56,7 +61,7 @@ func photo(t *testing.T, name string) {
 		return
 	}
 	time.Sleep(1500 * time.Millisecond) // Windows takes a moment to compose a new window
-	w := setup
+	w := shown.Load()
 	width, height := w.size()
 	screen, _, _ := procGetDC.Call(0)
 	dc, _, _ := gdi32.NewProc("CreateCompatibleDC").Call(screen)
@@ -85,7 +90,7 @@ func photo(t *testing.T, name string) {
 func until(t *testing.T, title string) {
 	t.Helper()
 	for range 400 {
-		if w := setup; w != nil && w.title != 0 && getText(w.title) == title {
+		if w := shown.Load(); w != nil && getText(w.title) == title {
 			time.Sleep(60 * time.Millisecond)
 			return
 		}
@@ -152,13 +157,13 @@ func TestSetupWindow(t *testing.T) {
 	c := open(s)
 	until(t, "Install Rust Box")
 	photo(t, "ask")
-	send(setup.option, bmClick, 0, 0)
-	key(setup.hwnd, windows.VK_RETURN)
+	send(shown.Load().option, bmClick, 0, 0)
+	key(shown.Load().hwnd, windows.VK_RETURN)
 	until(t, "Installing")
-	key(setup.hwnd, windows.VK_ESCAPE) // halfway through it can't be closed
+	key(shown.Load().hwnd, windows.VK_ESCAPE) // halfway through it can't be closed
 	until(t, "Rust Box is ready")
 	photo(t, "done")
-	key(setup.hwnd, windows.VK_RETURN)
+	key(shown.Load().hwnd, windows.VK_RETURN)
 	ends(t, c, ending{Yes, true})
 	if option.Load() {
 		t.Error("ignored the unchecked option")
@@ -167,13 +172,13 @@ func TestSetupWindow(t *testing.T) {
 	fail.Store(true)
 	c = open(s)
 	until(t, "Install Rust Box")
-	send(setup.mainButton, bmClick, 0, 0)
+	send(shown.Load().mainButton, bmClick, 0, 0)
 	until(t, "It couldn't be installed")
 	photo(t, "failed")
 	fail.Store(false)
-	send(setup.mainButton, bmClick, 0, 0)
+	send(shown.Load().mainButton, bmClick, 0, 0)
 	until(t, "Rust Box is ready")
-	send(setup.closeBtn, bmClick, 0, 0)
+	send(shown.Load().closeBtn, bmClick, 0, 0)
 	ends(t, c, ending{Cancel, true})
 	if !option.Load() {
 		t.Error("the option doesn't start checked")
@@ -181,26 +186,26 @@ func TestSetupWindow(t *testing.T) {
 
 	c = open(s)
 	until(t, "Install Rust Box")
-	send(setup.other, bmClick, 0, 0)
+	send(shown.Load().other, bmClick, 0, 0)
 	ends(t, c, ending{No, false})
 
 	c = open(s)
 	until(t, "Install Rust Box")
-	key(setup.hwnd, windows.VK_ESCAPE)
+	key(shown.Load().hwnd, windows.VK_ESCAPE)
 	ends(t, c, ending{Cancel, false})
 
 	s.Leaving, s.Ask.Title, s.Done.Title = true, "Uninstall Rust Box", "Rust Box was uninstalled"
 	c = open(s)
 	until(t, "Uninstall Rust Box")
-	send(setup.mainButton, bmClick, 0, 0)
+	send(shown.Load().mainButton, bmClick, 0, 0)
 	until(t, "Rust Box was uninstalled")
 	photo(t, "uninstalled")
-	send(setup.mainButton, bmClick, 0, 0)
+	send(shown.Load().mainButton, bmClick, 0, 0)
 	ends(t, c, ending{Yes, true})
 
 	c = open(Setup{Version: "0.9.0", Ask: Page{Title: "Rust Box couldn't open", Text: sentence(errors.New("the configuration is damaged")), Main: "Close"}, Bad: true})
 	until(t, "Rust Box couldn't open")
 	photo(t, "problem")
-	key(setup.hwnd, windows.VK_RETURN)
+	key(shown.Load().hwnd, windows.VK_RETURN)
 	ends(t, c, ending{Yes, false})
 }
