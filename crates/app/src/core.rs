@@ -360,11 +360,12 @@ impl Core {
         loop {
             run.wake.notified().await;
             if self.config().paused {
-                stop.cancel();
-                return pending().await; // what comes later is for the next round
+                break;
             }
             handle.kick();
         }
+        stop.cancel();
+        pending().await // what comes later is for the next round
     }
 
     fn default_data_dir(&self) -> PathBuf {

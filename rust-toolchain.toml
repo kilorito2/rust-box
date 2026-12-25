@@ -1,0 +1,5 @@
+# The same compiler everywhere: a new version doesn't change a build by itself.
+[toolchain]
+channel = "1.101.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

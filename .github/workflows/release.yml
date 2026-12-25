@@ -16,7 +16,7 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7.0.1
-      - run: sudo apt-get install -y musl-tools && rustup update stable --no-self-update && rustup target add "$(uname -m)-unknown-linux-musl"
+      - run: sudo apt-get install -y musl-tools && rustup toolchain install && rustup target add "$(uname -m)-unknown-linux-musl"
       - run: cargo test --workspace --locked
       - name: Build
         shell: pwsh
@@ -39,7 +39,7 @@ jobs:
       - name: The tag matches the version in Cargo.toml
         shell: pwsh
         run: if ((cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version -ne $env:GITHUB_REF_NAME.TrimStart('v')) { throw 'Change the version in Cargo.toml first.' }
-      - run: rustup update stable --no-self-update; rustup target add aarch64-pc-windows-msvc
+      - run: rustup toolchain install; rustup target add aarch64-pc-windows-msvc
       - run: cargo test --workspace --locked
       - name: Build
         shell: pwsh
