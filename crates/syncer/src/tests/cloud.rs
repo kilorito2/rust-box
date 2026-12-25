@@ -1,0 +1,317 @@
+//! A server that can be stopped, restarted and interfered with, and devices for it.
+
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::fs;
+use std::io;
+use std::net::SocketAddr;
+use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Request, Response};
+use hyper_util::rt::TokioIo;
+use rustbox_api::META_DIR;
+use rustbox_meta::Store;
+use rustbox_server::{Body, Server};
+use rustbox_storage::Disk;
+use rustbox_testutil::TestDir;
+use tokio::net::TcpListener;
+use tokio::time::sleep;
+
+use crate::files::TRASH_DIR;
+use crate::scan::scan;
+use crate::{Client, Config, Syncer};
+
+/// `None` cuts the connection without answering.
+type Answer = Pin<Box<dyn Future<Output = Option<Response<Body>>> + Send>>;
+type Intercept = Arc<dyn Fn(Arc<Server>, Request<Incoming>) -> Answer + Send + Sync>;
+
+#[derive(Default)]
+struct Behavior {
+    server: Option<Arc<Server>>,
+    store: Option<Arc<Store>>,
+    /// Answers the requests instead of the server.
+    intercept: Option<Intercept>,
+}
+
+pub struct Cloud {
+    pub addr: SocketAddr,
+    behavior: Arc<Mutex<Behavior>>,
+    accepting: tokio::task::JoinHandle<()>,
+    pub dir: TestDir,
+}
+
+impl Cloud {
+    pub async fn new() -> Arc<Cloud> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let behavior = Arc::new(Mutex::new(Behavior::default()));
+        let shared = behavior.clone();
+        let accepting = tokio::spawn(async move {
+            loop {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let behavior = shared.clone();
+                let service = service_fn(move |req| {
+                    let (server, intercept) = {
+                        let b = behavior.lock().unwrap();
+                        (b.server.clone(), b.intercept.clone())
+                    };
+                    async move {
+                        let Some(server) = server else { return Err(io::Error::other("it's down")) };
+                        let Some(intercept) = intercept else { return Ok(server.handle(req).await) };
+                        intercept(server, req).await.ok_or_else(|| io::Error::other("cut"))
+                    }
+                });
+                tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(tcp), service));
+            }
+        });
+        let cloud = Cloud { addr, behavior, accepting, dir: rustbox_testutil::dir() };
+        cloud.start("rustbox.db");
+        Arc::new(cloud)
+    }
+
+    pub fn start(&self, db: &str) {
+        let store = Arc::new(Store::open(&self.dir.join(db)).unwrap());
+        let server = Server::new(store.clone(), Disk::new(&self.dir.join("blobs")).unwrap());
+        let mut b = self.behavior.lock().unwrap();
+        (b.server, b.store) = (Some(server), Some(store));
+    }
+
+    /// Simulates a server that is down, and waits until it lets go of its files.
+    pub async fn stop(&self) {
+        let left: Weak<Store> = {
+            let mut b = self.behavior.lock().unwrap();
+            b.server = None;
+            b.store.take().as_ref().map(Arc::downgrade).unwrap()
+        };
+        while left.upgrade().is_some() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    pub fn intercept<F: Future<Output = Option<Response<Body>>> + Send + 'static>(
+        &self,
+        answer: impl Fn(Arc<Server>, Request<Incoming>) -> F + Send + Sync + 'static,
+    ) {
+        self.behavior.lock().unwrap().intercept = Some(Arc::new(move |server, req| Box::pin(answer(server, req))));
+    }
+
+    pub fn behave(&self) {
+        self.behavior.lock().unwrap().intercept = None;
+    }
+
+    pub fn store<T>(&self, read: impl FnOnce(&Store) -> T) -> T {
+        let store = self.behavior.lock().unwrap().store.clone().expect("the server is down");
+        read(&store)
+    }
+
+    pub async fn pc(self: &Arc<Cloud>, name: &str) -> Pc {
+        let dir = rustbox_testutil::dir();
+        let mut pc = Pc { syncer: None, token: String::new(), name: name.to_owned(), cloud: self.clone(), dir };
+        pc.syncer = Some(Syncer::open(pc.config()).await.unwrap());
+        pc
+    }
+
+    /// Whether the server has that content.
+    pub fn has(&self, data: &[u8]) -> bool {
+        let sha = crate::files::sha256(data);
+        self.dir.join("blobs").join(&sha[..2]).join(&sha).exists()
+    }
+
+    fn latest_seq(&self) -> i64 {
+        self.store(|m| m.changes(0, 1).unwrap().latest_seq)
+    }
+
+    /// Fails if, at rest, some device still wants to write to the server.
+    pub async fn quiet(&self, pcs: &mut [&mut Pc]) {
+        let before = self.latest_seq();
+        sync_all(pcs).await;
+        assert_eq!(before, self.latest_seq(), "changes keep coming at rest");
+    }
+}
+
+impl Drop for Cloud {
+    fn drop(&mut self) {
+        self.accepting.abort();
+        *self.behavior.lock().unwrap() = Behavior::default(); // idle connections also hold it
+    }
+}
+
+pub fn text(status: u16, data: impl Into<Bytes>) -> Response<Body> {
+    let body = Full::new(data.into()).map_err(|never: Infallible| match never {}).boxed_unsync();
+    Response::builder().status(status).body(body).unwrap()
+}
+
+/// A device.
+pub struct Pc {
+    pub syncer: Option<Syncer>,
+    token: String,
+    pub name: String,
+    cloud: Arc<Cloud>,
+    pub dir: TestDir,
+}
+
+impl Deref for Pc {
+    type Target = Syncer;
+    fn deref(&self) -> &Syncer {
+        self.syncer.as_ref().expect("it's closed")
+    }
+}
+
+impl DerefMut for Pc {
+    fn deref_mut(&mut self) -> &mut Syncer {
+        self.syncer.as_mut().expect("it's closed")
+    }
+}
+
+impl Pc {
+    /// Links the device again every time: some tests change the database.
+    pub fn config(&mut self) -> Config {
+        self.token = self.cloud.store(|m| m.add_device(&self.name).unwrap().1);
+        self.same_config()
+    }
+
+    fn same_config(&self) -> Config {
+        Config { quiet: Duration::ZERO, ..Config::new(self.dir.to_path_buf(), Client::plain(self.cloud.addr), self.token.clone(), self.name.clone()) }
+    }
+
+    /// Links the device again to a server that lost its list.
+    pub fn relink(&mut self) {
+        self.remote.token = self.config().token;
+    }
+
+    pub async fn reopen(&mut self) {
+        self.syncer.take().unwrap().close().await;
+        self.syncer = Some(Syncer::open(self.same_config()).await.unwrap());
+    }
+
+    pub async fn sync(&mut self) {
+        for _ in 0..20 {
+            if !self.cycle().await.unwrap_or_else(|e| panic!("{}: {e}", self.name)) {
+                return;
+            }
+        }
+        panic!("{}: doesn't converge", self.name);
+    }
+
+    pub fn full(&self, rel: &str) -> PathBuf {
+        rel.split('/').fold(self.dir.to_path_buf(), |dir, seg| dir.join(seg))
+    }
+
+    /// Looks `rel` up ignoring case, as Windows does, and returns the name that already
+    /// exists. That way the tests are valid on Linux too.
+    pub fn actual(&self, rel: &str) -> PathBuf {
+        rel.split('/').fold(self.dir.to_path_buf(), |dir, seg| {
+            let names = fs::read_dir(&dir).into_iter().flatten().filter_map(|e| e.ok()?.file_name().into_string().ok());
+            let have = names.into_iter().find(|n| n.to_lowercase() == seg.to_lowercase());
+            dir.join(have.as_deref().unwrap_or(seg))
+        })
+    }
+
+    pub fn write(&self, rel: &str, content: impl AsRef<[u8]>) {
+        let full = self.full(rel);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(full, content).unwrap();
+    }
+
+    pub fn rm(&self, rel: &str) {
+        let full = self.full(rel);
+        if full.is_dir() { fs::remove_dir_all(full).unwrap() } else { fs::remove_file(full).unwrap() }
+    }
+
+    pub fn mkdir(&self, rel: &str) {
+        fs::create_dir_all(self.full(rel)).unwrap();
+    }
+
+    pub fn rename(&self, from: &str, to: &str) {
+        fs::rename(self.full(from), self.full(to)).unwrap();
+    }
+
+    /// Every file and its content.
+    pub fn tree(&self) -> BTreeMap<String, String> {
+        read(&self.dir, false)
+    }
+
+    pub fn everything(&self) -> BTreeMap<String, String> {
+        read(&self.dir, true)
+    }
+
+    #[track_caller]
+    pub fn expect(&self, want: &str) {
+        assert_eq!(show(&self.tree()), want, "{}", self.name);
+    }
+
+    #[track_caller]
+    pub fn expect_trash(&self, content: &str) {
+        assert!(read(&self.full(TRASH_DIR), true).values().any(|v| v == content), "{}: {content:?} isn't in the trash", self.name);
+    }
+
+    /// Checks that `rel` holds `current` and that there is a copy with `other`.
+    #[track_caller]
+    pub fn expect_conflict(&self, rel: &str, current: &str, by: &str, other: &str) {
+        let tree = self.tree();
+        let (stem, ext) = rel.rsplit_once('.').unwrap();
+        let (prefix, suffix) = (format!("{stem} (conflict {by} "), format!(").{ext}"));
+        let copy = tree.iter().any(|(k, v)| k.starts_with(&prefix) && k.ends_with(&suffix) && v == other);
+        assert!(copy && tree.get(rel).is_some_and(|v| v == current), "{}: both versions weren't kept: {}", self.name, show(&tree));
+    }
+
+    /// The folders as they look on the disk.
+    pub fn dirs(&self) -> String {
+        let mut dirs: Vec<_> = scan(&self.folder.root).unwrap().files.into_values().filter(|f| f.is_dir).map(|f| f.path).collect();
+        dirs.sort();
+        dirs.join(" ")
+    }
+
+    pub fn temporaries(&self) -> usize {
+        fs::read_dir(self.full(crate::files::TMP_DIR)).unwrap().count()
+    }
+
+    pub fn problems(&self) -> Vec<crate::Problem> {
+        self.handle().status().problems
+    }
+}
+
+fn read(base: &Path, keep_meta: bool) -> BTreeMap<String, String> {
+    fn walk(dir: &Path, prefix: &str, keep_meta: bool, out: &mut BTreeMap<String, String>) {
+        for e in fs::read_dir(dir).unwrap() {
+            let e = e.unwrap();
+            let name = e.file_name().into_string().unwrap();
+            let kind = e.file_type().unwrap();
+            if kind.is_symlink() || name.starts_with("state.db") || (name == META_DIR && !keep_meta) {
+                continue;
+            }
+            let rel = format!("{prefix}{name}");
+            if kind.is_dir() {
+                walk(&e.path(), &format!("{rel}/"), keep_meta, out);
+            } else {
+                out.insert(rel, String::from_utf8_lossy(&fs::read(e.path()).unwrap()).into_owned());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(base, "", keep_meta, &mut out);
+    out
+}
+
+pub fn show(tree: &BTreeMap<String, String>) -> String {
+    let mut list: Vec<_> = tree.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    list.sort();
+    list.join("; ")
+}
+
+pub async fn sync_all(pcs: &mut [&mut Pc]) {
+    for _ in 0..3 {
+        for p in pcs.iter_mut() {
+            p.sync().await;
+        }
+    }
+}

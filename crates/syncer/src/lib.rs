@@ -1,12 +1,42 @@
 //! Keeps a local folder identical to the server's.
 
+mod core;
+mod decide;
+mod fault;
+mod files;
+mod os;
+mod remote;
+mod root;
+mod run;
+mod scan;
+mod state;
+mod status;
+mod sync;
+#[cfg(test)]
+mod tests;
+#[cfg_attr(not(windows), path = "watch_other.rs")]
+mod watch;
+
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use anyhow::anyhow;
+use rustbox_api::valid_client_name;
 use rustbox_link::Client;
 use serde::Serialize;
 use time::OffsetDateTime;
-use tokio_util::sync::CancellationToken;
+use tokio::sync::oneshot;
+use tokio::task::spawn_blocking;
+use tokio_util::sync::{CancellationToken, DropGuard};
+
+use crate::core::Core;
+use crate::fault::Fault;
+use crate::files::{Folder, STATE_FILE};
+use crate::remote::{Remote, STALL_TIMEOUT};
+use crate::state::State;
+use crate::status::Shared;
+use crate::sync::Cycle;
 
 /// The client options.
 pub struct Config {
@@ -92,43 +122,89 @@ pub struct Status {
 
 /// Follows and nudges a [`Syncer`] from anywhere.
 #[derive(Clone)]
-pub struct Handle {}
+pub struct Handle {
+    shared: Arc<Shared>,
+}
 
 impl Handle {
     pub fn status(&self) -> Status {
-        todo!()
+        self.shared.status()
     }
+
     /// Asks for a full cycle as soon as possible.
     pub fn kick(&self) {
-        todo!()
+        self.shared.kick.notify_one();
     }
 }
 
 /// Syncs a folder.
-pub struct Syncer {}
+pub struct Syncer {
+    dir: PathBuf,
+    poll: Duration,
+    rescan: Duration,
+    trash_days: u32,
+    core: Arc<Mutex<Core>>,
+    folder: Arc<Folder>,
+    remote: Remote,
+    shared: Arc<Shared>,
+    /// Resolves when nothing uses the folder anymore.
+    gone: oneshot::Receiver<()>,
+}
 
-#[allow(unused_variables)]
 impl Syncer {
     /// Opens the folder and its state. Fails with [`rustbox_lock::Error::Held`] among
     /// its causes if another client is using it.
     pub async fn open(cfg: Config) -> Result<Syncer, Error> {
-        todo!()
+        if !valid_client_name(&cfg.name) {
+            return Err(anyhow!("invalid device name: {:?} (letters, numbers, space, dot and dashes; up to 40)", cfg.name).into());
+        }
+        if cfg.token.is_empty() {
+            return Err(anyhow!("the connection to the server is missing").into());
+        }
+        spawn_blocking(move || Syncer::open_now(cfg)).await.map_err(|e| Error::Other(e.into()))?.map_err(Error::from)
     }
+
+    fn open_now(cfg: Config) -> Result<Syncer, Fault> {
+        let Config { dir, client, token, name, must_exist, poll, rescan, quiet, trash_days } = cfg;
+        let (folder, gone) = Folder::open(&dir, name, must_exist)?;
+        let folder = Arc::new(folder);
+        let state = State::open(&dir.join(STATE_FILE))?;
+        folder.clean_temp();
+        let shared = Arc::new(Shared::default());
+        let core = Arc::new(Mutex::new(Core::new(state, folder.clone(), quiet, shared.clone())));
+        Ok(Syncer { dir, poll, rescan, trash_days, core, folder, remote: Remote { client, token, stall: STALL_TIMEOUT }, shared, gone })
+    }
+
     pub fn handle(&self) -> Handle {
-        todo!()
+        Handle { shared: self.shared.clone() }
     }
+
+    /// Prepares a cycle, which stops when the guard is dropped.
+    fn start(&self) -> (Cycle, DropGuard) {
+        let stop = CancellationToken::new();
+        let guard = stop.clone().drop_guard();
+        (Cycle { core: self.core.clone(), folder: self.folder.clone(), remote: self.remote.clone(), shared: self.shared.clone(), stop }, guard)
+    }
+
     /// Does a full sync. `true` means there is work left that should be resumed right
-    /// away.
+    /// away. An error means the server isn't available or the folder couldn't be read;
+    /// problems with a single file stay in the status and are retried in the next cycle.
     pub async fn cycle(&mut self) -> Result<bool, Error> {
-        todo!()
+        let (cycle, _guard) = self.start();
+        cycle.pull().await?;
+        Ok(cycle.reconcile().await?.again)
     }
+
     /// Syncs until `stop`. It returns an error if it can't go on: [`Error::FolderMissing`]
     /// or [`Error::Unlinked`].
     pub async fn run(&mut self, stop: CancellationToken) -> Result<(), Error> {
-        todo!()
+        stop.run_until_cancelled(self.follow()).await.unwrap_or(Ok(()))
     }
+
     /// Releases the folder: when it returns, another client can open it.
     pub async fn close(self) {
-        todo!()
+        let Syncer { core, folder, gone, .. } = self;
+        let _ = spawn_blocking(move || drop((core, folder))).await; // closing the state writes to the disk
+        let _ = gone.await; // whatever was cut short may still be finishing
     }
 }

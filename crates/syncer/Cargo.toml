@@ -8,11 +8,10 @@ publish = false
 [dependencies]
 anyhow = "1.0.105"
 bytes = "1"
-cap-std = "4.0.3"
 data-encoding = "2.11.1"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["full"] }
-notify = "9.0.1"
+rand = "0.10.5"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 rustbox-api = { path = "../api" }
 rustbox-link = { path = "../link" }
@@ -21,14 +20,35 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
 thiserror = "2.0.24"
-time = { version = "0.3.55", features = ["serde", "formatting", "parsing", "local-offset"] }
+time = { version = "0.3.55", features = ["serde", "formatting", "parsing", "macros", "local-offset"] }
 tokio = { version = "1.55.0", features = ["full"] }
 tokio-util = { version = "0.7.20", features = ["full"] }
 tracing = "0.1.45"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
+
+[target.'cfg(not(windows))'.dependencies]
+cap-std = "4.0.3"
+notify = "9.0.1"
+
 [dev-dependencies]
+hyper-util = { version = "0.1.22", features = ["full"] }
 rustbox-host = { path = "../host" }
+rustbox-meta = { path = "../meta" }
+rustbox-server = { path = "../server" }
+rustbox-storage = { path = "../storage" }
 rustbox-testutil = { path = "../testutil" }
+tokio = { version = "1.55.0", features = ["test-util"] }
 
 [lints]
 workspace = true

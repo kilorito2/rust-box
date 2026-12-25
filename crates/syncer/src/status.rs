@@ -1,0 +1,139 @@
+//! Gathers the progress so that others can follow it.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use time::OffsetDateTime;
+use tokio::sync::Notify;
+
+use crate::decide::Action;
+use crate::fault::Fault;
+use crate::{Phase, Problem, Status};
+
+const MAX_PROBLEMS: usize = 200;
+
+/// What a [`crate::Handle`] shares with its syncer.
+#[derive(Default)]
+pub struct Shared {
+    board: Mutex<Board>,
+    pub kick: Notify,
+}
+
+#[derive(Default)]
+struct Board {
+    now: Status,
+    /// From this cycle, by key.
+    problems: HashMap<String, Problem>,
+    /// From the previous one, to avoid repeating warnings in the log.
+    previous: HashMap<String, Problem>,
+}
+
+impl Shared {
+    fn board(&self) -> MutexGuard<'_, Board> {
+        self.board.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn new_round(&self) {
+        let mut b = self.board();
+        b.previous = std::mem::take(&mut b.problems);
+    }
+
+    /// Records a problem and says whether it's new.
+    fn problem(&self, key: &str, path: &str, reason: String) -> bool {
+        let mut b = self.board();
+        let problem = Problem { path: path.to_owned(), reason };
+        let is_new = b.previous.get(key) != Some(&problem);
+        b.problems.insert(key.to_owned(), problem);
+        is_new
+    }
+
+    /// Puts a file that couldn't be synced in plain sight.
+    pub fn report(&self, key: &str, path: &str, err: &Fault) {
+        if self.problem(key, path, err.reason()) {
+            tracing::warn!(path, %err, "couldn't sync, will retry");
+        }
+    }
+
+    pub fn start(&self, actions: impl Iterator<Item = Action>) {
+        let total = actions.filter(|a| counts(*a)).count();
+        let mut b = self.board();
+        (b.now.total, b.now.done, b.now.current) = (total, 0, String::new());
+        if total > 0 && b.now.phase != Phase::Starting {
+            b.now.phase = Phase::Syncing;
+        }
+    }
+
+    pub fn working(&self, path: &str) {
+        self.board().now.current = path.to_owned();
+    }
+
+    pub fn done(&self, action: Action) {
+        if counts(action) {
+            self.board().now.done += 1;
+        }
+    }
+
+    pub fn finish(&self) {
+        self.board().now.current.clear();
+    }
+
+    pub fn set(&self, phase: Phase, error: String) {
+        let mut b = self.board();
+        (b.now.phase, b.now.error) = (phase, error);
+        if phase == Phase::Ok {
+            b.now.last_ok = Some(OffsetDateTime::now_utc());
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        let b = self.board();
+        // During a cycle the problems from the previous one are still shown.
+        let before = matches!(b.now.phase, Phase::Syncing | Phase::Starting).then_some(&b.previous);
+        let all: BTreeMap<&String, &Problem> = before.into_iter().flatten().chain(&b.problems).collect();
+        let mut problems: Vec<Problem> = all.into_values().cloned().collect();
+        problems.sort_by(|a, b| a.path.cmp(&b.path));
+        problems.truncate(MAX_PROBLEMS);
+        Status { problems, ..b.now.clone() }
+    }
+}
+
+/// Bookkeeping isn't work worth showing.
+fn counts(a: Action) -> bool {
+    !matches!(a, Action::Forget | Action::Adopt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounds() {
+        let s = Shared::default();
+        assert_eq!(s.status(), Status::default());
+        assert!(s.problem("a", "A", "x".into()));
+        s.new_round();
+        assert_eq!(s.status().problems.len(), 1, "still shown while syncing");
+        assert!(!s.problem("a", "A", "x".into()), "already reported");
+        assert!(s.problem("b", "B", "x".into()));
+        s.start([Action::Forget, Action::Upload, Action::Download].into_iter());
+        assert_eq!((s.status().phase, s.status().total), (Phase::Starting, 2));
+        s.set(Phase::Ok, String::new());
+        s.new_round();
+        assert_eq!(s.status().problems, []);
+        assert!(s.status().last_ok.is_some());
+        s.start([Action::Upload].into_iter());
+        s.working("c");
+        s.done(Action::Upload);
+        s.done(Action::Adopt);
+        let now = s.status();
+        assert_eq!((now.phase, now.done, now.current.as_str(), now.problems.len()), (Phase::Syncing, 1, "c", 2));
+    }
+
+    #[test]
+    fn as_the_panel_reads_it() {
+        let mut s = Status { phase: Phase::Offline, ..Status::default() };
+        assert_eq!(serde_json::to_string(&s).unwrap(), r#"{"phase":"offline","total":0,"done":0,"current":"","problems":[],"error":"","lastOk":null}"#);
+        s.last_ok = Some(OffsetDateTime::UNIX_EPOCH);
+        assert!(serde_json::to_string(&s).unwrap().contains(r#""lastOk":"1970-01-01T00:00:00Z""#));
+    }
+}
