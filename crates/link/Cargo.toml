@@ -12,8 +12,9 @@ data-encoding = "2.11.1"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["full"] }
 hyper-util = { version = "0.1.22", features = ["full"] }
+if-addrs = "0.15.0"
 rustbox-api = { path = "../api" }
-rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
@@ -21,12 +22,14 @@ socket2 = "0.6"
 subtle = "2.6.1"
 thiserror = "2.0.24"
 tokio = { version = "1.55.0", features = ["full"] }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
+tower-service = "0.3.3"
 tracing = "0.1.45"
 
 [dev-dependencies]
-rcgen = "0.14.12"
-rustbox-testutil = { path = "../testutil" }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+futures-core = "0.3"
+tokio = { version = "1.55.0", features = ["test-util"] }
 
 [lints]
 workspace = true

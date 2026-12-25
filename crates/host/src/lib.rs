@@ -1,12 +1,31 @@
 //! Runs a complete server on a data folder: certificate, catalog, store, network and
 //! cleanup.
 
-use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+mod identity;
+mod net;
+#[cfg(test)]
+mod tests;
 
+use std::path::Path;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Weak};
+use std::time::Duration;
+use std::{fs, thread};
+
+use anyhow::{Context, bail, ensure};
+use rustbox_api::{Fingerprint, Invite, valid_host};
+use rustbox_lock::Lock;
 use rustbox_meta::Store;
 use rustbox_server::Server;
+use rustbox_storage::Disk;
+use rustls::ServerConfig;
+use time::OffsetDateTime;
+use tokio::sync::Mutex;
+use tokio::task::spawn_blocking;
+use tokio::time::{sleep, timeout};
+
+use crate::identity::identity;
+use crate::net::{Handler, Listening};
 
 /// The port servers listen on.
 pub const DEFAULT_PORT: u16 = 47600;
@@ -14,45 +33,168 @@ pub const DEFAULT_PORT: u16 = 47600;
 /// How long a link code lasts.
 pub const INVITE_TTL: Duration = Duration::from_secs(60 * 60);
 
+/// How often to check whether the data is still being used, and for how long. A busy disk
+/// may take more than ten seconds to confirm a single write.
+const RELEASE_CHECK: Duration = Duration::from_millis(10);
+const RELEASE_LIMIT: Duration = Duration::from_secs(60);
+
 /// An open server. Dropping it stops serving; [`Host::close`] also waits for it.
 pub struct Host {
     pub meta: Arc<Store>,
     pub server: Arc<Server>,
+    tls: Arc<ServerConfig>,
+    fingerprint: Fingerprint,
+    listening: Mutex<Option<Listening>>,
+    port: AtomicU16,
+    /// Prevents two cleanups at once.
+    cleaning: Arc<Mutex<()>>,
+    /// The last one, so it's dropped after the rest.
+    data: DataLock,
 }
 
-#[allow(unused_variables)]
 impl Host {
     /// Opens the data. Fails with [`rustbox_lock::Error::Held`] among its causes if
     /// another server is using it.
     pub async fn open(dir: &Path) -> anyhow::Result<Host> {
-        todo!()
+        let dir = dir.to_owned();
+        spawn_blocking(move || Host::open_now(&dir)).await?
     }
+
+    fn open_now(dir: &Path) -> anyhow::Result<Host> {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(dir)?;
+        let lock = rustbox_lock::acquire(&dir.join("server.lock"))?;
+        let (tls, fingerprint) = identity(dir).context("read the server identity")?;
+        let meta = Arc::new(Store::open(&dir.join("rustbox.db")).context("open the database")?);
+        let disk = Disk::new(&dir.join("blobs")).context("open the store")?;
+        let server = Server::new(meta.clone(), disk);
+        let data = DataLock { lock: Some(lock), meta: Arc::downgrade(&meta), server: Arc::downgrade(&server) };
+        Ok(Host { meta, server, tls, fingerprint, listening: Mutex::default(), port: AtomicU16::new(0), cleaning: Arc::default(), data })
+    }
+
     /// How devices recognize this server, in hexadecimal.
     pub fn fingerprint(&self) -> String {
-        todo!()
+        self.fingerprint.iter().map(|b| format!("{b:02x}")).collect()
     }
+
     /// Starts serving on `addr`, `ip:port` or `:port` for every network. If it was
     /// already listening on another address, it replaces it. Outside 127.0.0.1 it also
     /// answers searches on the local network.
     pub async fn listen(&self, addr: &str) -> anyhow::Result<()> {
-        todo!()
+        let mut listening = self.listening.lock().await;
+        if let Some(previous) = listening.take() {
+            previous.stop().await;
+        }
+        let server = self.server.clone();
+        let handler: Handler = Arc::new(move |req| Box::pin(server.clone().handle(req)));
+        let new = Listening::start(addr, self.tls.clone(), self.fingerprint, handler).await;
+        let new = new.with_context(|| format!("listen on {addr}"))?;
+        self.port.store(new.port, Ordering::Relaxed);
+        *listening = Some(new);
+        Ok(())
     }
+
     /// The port in use.
     pub fn port(&self) -> u16 {
-        todo!()
+        self.port.load(Ordering::Relaxed)
     }
+
     /// Generates a link code. `extra` holds additional addresses, such as a public name;
     /// they go after the local ones.
     pub async fn invite(&self, ips: &[String], extra: &[String]) -> anyhow::Result<String> {
-        todo!()
+        let port = self.port();
+        let mut hosts: Vec<_> = ips.iter().map(|ip| if ip.contains(':') { format!("[{ip}]:{port}") } else { format!("{ip}:{port}") }).collect();
+        for e in extra {
+            if !valid_host(e) {
+                bail!("invalid address: {e:?} (it has to be name:port)");
+            }
+            hosts.push(e.clone());
+        }
+        ensure!(!hosts.is_empty(), "this device isn't connected to any network");
+        let invite = Invite::new(&self.fingerprint, &hosts);
+        let (meta, secret) = (self.meta.clone(), invite.secret_text());
+        spawn_blocking(move || meta.add_invite(&secret, INVITE_TTL)).await??;
+        Ok(invite.to_string())
     }
+
     /// Expires history older than `keep_days` (0 = never) and frees the contents nobody
     /// uses anymore. Returns how much space it freed.
     pub async fn clean(&self, keep_days: u32) -> anyhow::Result<u64> {
-        todo!()
+        let turn = self.cleaning.clone().lock_owned().await;
+        let (meta, server) = (self.meta.clone(), self.server.clone());
+        let work = move || {
+            let _turn = turn; // the work goes on even if nobody waits for it anymore
+            let cutoff = OffsetDateTime::now_utc().checked_sub(time::Duration::days(keep_days.into()));
+            if let Some(cutoff) = cutoff.filter(|_| keep_days > 0) {
+                meta.purge_older(cutoff)?;
+            }
+            server.collect()
+        };
+        let freed = spawn_blocking(work).await??;
+        if freed > 0 {
+            tracing::info!(bytes = freed, "space freed");
+        }
+        Ok(freed)
     }
+
     /// Stops serving, gives requests in progress 3 seconds and releases the data.
     pub async fn close(self) {
-        todo!()
+        let Host { meta, server, listening, data, .. } = self;
+        if let Some(listening) = listening.into_inner() {
+            listening.stop().await;
+        }
+        // A request that was cut may still be writing to the disk.
+        let release = async {
+            while Arc::strong_count(&server) > 1 {
+                sleep(RELEASE_CHECK).await;
+            }
+            let _ = spawn_blocking(move || drop((server, meta))).await; // closing the database also writes
+            while !data.unused() {
+                sleep(RELEASE_CHECK).await;
+            }
+        };
+        if timeout(RELEASE_LIMIT, release).await.is_err() {
+            tracing::warn!("the server's data is still being used after closing it");
+        }
+    }
+}
+
+/// Keeps other servers away from the data until nobody uses it. Blocking work goes on
+/// after whoever asked for it is gone, so dropping the [`Host`] isn't enough.
+struct DataLock {
+    lock: Option<Lock>,
+    meta: Weak<Store>,
+    server: Weak<Server>,
+}
+
+impl DataLock {
+    fn unused(&self) -> bool {
+        unused(&self.meta, &self.server)
+    }
+}
+
+fn unused(meta: &Weak<Store>, server: &Weak<Server>) -> bool {
+    meta.strong_count() == 0 && server.strong_count() == 0
+}
+
+impl Drop for DataLock {
+    fn drop(&mut self) {
+        if self.unused() {
+            return;
+        }
+        let (lock, meta, server) = (self.lock.take(), self.meta.clone(), self.server.clone());
+        // The async runtime may be shutting down, so it can't wait there.
+        let waiting = thread::Builder::new().spawn(move || {
+            while !unused(&meta, &server) {
+                thread::sleep(RELEASE_CHECK);
+            }
+            drop(lock);
+        });
+        if let Err(err) = waiting {
+            tracing::warn!(%err, "couldn't wait for the server's data to be free");
+        }
     }
 }

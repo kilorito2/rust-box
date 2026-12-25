@@ -9,22 +9,27 @@ publish = false
 anyhow = "1.0.105"
 hyper = { version = "1.13.1", features = ["full"] }
 hyper-util = { version = "0.1.22", features = ["full"] }
-rcgen = "0.14.12"
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 rustbox-api = { path = "../api" }
 rustbox-link = { path = "../link" }
 rustbox-lock = { path = "../lock" }
 rustbox-meta = { path = "../meta" }
 rustbox-server = { path = "../server" }
 rustbox-storage = { path = "../storage" }
-rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-thiserror = "2.0.24"
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
+socket2 = "0.6"
 time = "0.3.55"
 tokio = { version = "1.55.0", features = ["full"] }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 tracing = "0.1.45"
 
 [dev-dependencies]
+bytes = "1"
+futures-core = "0.3"
+http-body-util = "0.1.5"
 rustbox-testutil = { path = "../testutil" }
+sha2 = "0.11.3"
+tokio = { version = "1.55.0", features = ["test-util"] }
 
 [lints]
 workspace = true
