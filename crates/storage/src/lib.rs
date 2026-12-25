@@ -3,6 +3,7 @@
 
 mod disk;
 mod index;
+mod shelf;
 
 pub use disk::{Assembly, Content, Disk, Upload};
 pub use rustbox_vault::{BadKey, Cutter, Key, Name};

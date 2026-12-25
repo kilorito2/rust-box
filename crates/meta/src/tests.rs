@@ -311,7 +311,7 @@ fn stored_like_go() {
     assert_eq!(types("SELECT secret_hash, expires_at FROM invites"), [Blob, Int]);
     let pragma = |name: &str| db.pragma_query_value(None, name, |r| r.get::<_, rusqlite::types::Value>(0)).unwrap();
     assert_eq!(pragma("journal_mode"), "wal".to_owned().into());
-    assert_eq!((pragma("synchronous"), pragma("foreign_keys"), pragma("user_version")), (2.into(), 1.into(), 3.into()));
+    assert_eq!((pragma("synchronous"), pragma("foreign_keys"), pragma("user_version")), (1.into(), 1.into(), 3.into()));
 }
 
 /// A panic with the database in hand undoes its transaction and doesn't lock out the rest.

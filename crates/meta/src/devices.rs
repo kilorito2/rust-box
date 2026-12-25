@@ -117,14 +117,13 @@ impl Store {
 
     /// The device that owns a key.
     pub fn authenticate(&self, token: &str) -> Result<Device> {
-        let db = self.db();
         let sql = "SELECT id, name, created_at, last_seen FROM devices WHERE token_hash=?";
-        let d = db.prepare_cached(sql)?.query_row([hash_secret(token)], device).optional()?.ok_or(Error::NotFound)?;
+        let d = self.db().prepare_cached(sql)?.query_row([hash_secret(token)], device).optional()?.ok_or(Error::NotFound)?;
         let now = self.now();
         // The first time always counts: `accept_vault` needs to know.
         if d.last_seen == d.created_at || now.saturating_sub(to_ms(d.last_seen)) > SEEN_EVERY_MS {
             let now = now.max(to_ms(d.created_at) + 1);
-            db.execute("UPDATE devices SET last_seen=? WHERE id=?", [now, d.id])?;
+            self.tx(|tx| Ok(tx.execute("UPDATE devices SET last_seen=? WHERE id=?", [now, d.id])?))?;
         }
         Ok(d)
     }
@@ -138,9 +137,9 @@ impl Store {
 
     /// Revokes a device's key. Its files are left alone.
     pub fn remove_device(&self, id: i64) -> Result<()> {
-        match self.db().execute("DELETE FROM devices WHERE id=?", [id])? {
+        self.tx(|tx| match tx.execute("DELETE FROM devices WHERE id=?", [id])? {
             0 => Err(Error::NotFound),
             _ => Ok(()),
-        }
+        })
     }
 }

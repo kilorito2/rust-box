@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -52,11 +52,14 @@ pub(crate) enum Part {
     New(usize),
 }
 
-/// What is stored and where. What isn't committed here doesn't exist.
+/// What is stored and where. What isn't committed here doesn't exist. Commits don't wait for
+/// the disk: whoever makes one that matters has to.
 pub(crate) struct Index {
     db: Connection,
     /// Chunks somebody is counting on, although no content may use them yet, or anymore.
     pins: HashMap<i64, usize>,
+    /// Packs that somebody is still adding to. The cleanup leaves them alone.
+    shelves: HashSet<String>,
 }
 
 impl Index {
@@ -64,7 +67,7 @@ impl Index {
         let mut db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
-        db.pragma_update(None, "synchronous", "FULL")?;
+        db.pragma_update(None, "synchronous", "NORMAL")?;
         db.pragma_update(None, "foreign_keys", true)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         match tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))? {
@@ -80,7 +83,7 @@ impl Index {
             return Err(Error::WrongKey);
         }
         tx.commit()?;
-        Ok(Index { db, pins: HashMap::new() })
+        Ok(Index { db, pins: HashMap::new(), shelves: HashSet::new() })
     }
 
     /// The size of a content, if all of it is stored and undamaged.
@@ -155,15 +158,16 @@ impl Index {
     }
 
     /// Records new chunks and the content they are for, if there is one: all or nothing.
-    /// The pack has to be safe on the disk already. Tells whether the pack is needed.
+    /// The pack has to be safe on the disk already. Tells whether the pack is needed; a
+    /// shelf stays anyway.
     pub fn commit(&mut self, new: &[Place], content: Option<(&str, u64, &[Part])>) -> Result<bool> {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut ids = Vec::with_capacity(new.len());
         let mut used = false;
-        if let Some(first) = new.first() {
-            let total = new.iter().map(|p| p.stored as u64).sum::<u64>();
-            tx.execute("INSERT INTO packs (name, size) VALUES (?, ?)", params![first.pack, total])?;
-            let pack = tx.last_insert_rowid();
+        if let (Some(first), Some(last)) = (new.first(), new.last()) {
+            // In a shelf, another content may have been recorded first even if it comes after.
+            let sql = "INSERT INTO packs (name, size) VALUES (?, ?) ON CONFLICT (name) DO UPDATE SET size=MAX(size, excluded.size) RETURNING id";
+            let pack: i64 = tx.prepare_cached(sql)?.query_row(params![first.pack, last.start + last.stored as u64], |r| r.get(0))?;
             // If another upload stored the same chunk in the meantime, that one stays,
             // unless it's damaged.
             let mut insert = tx.prepare_cached(
@@ -175,7 +179,7 @@ impl Index {
                 used |= insert.execute(params![&p.name[..], pack, p.start, p.stored, p.size])? > 0;
                 ids.push(find.query_row([&p.name[..]], |r| r.get::<_, i64>(0))?);
             }
-            if !used {
+            if !used && !self.shelves.contains(&first.pack) {
                 tx.execute("DELETE FROM packs WHERE id=?", [pack])?;
             }
         }
@@ -197,7 +201,19 @@ impl Index {
         Ok(used)
     }
 
-    pub fn delete(&self, sha: &str) -> Result<()> {
+    /// Puts on record a pack that contents will share.
+    pub fn start_shelf(&mut self, name: &str) -> Result<()> {
+        self.db.execute("INSERT INTO packs (name, size) VALUES (?, 0)", [name])?;
+        self.shelves.insert(name.to_owned());
+        Ok(())
+    }
+
+    /// Nobody is going to add to it anymore.
+    pub fn end_shelf(&mut self, name: &str) {
+        self.shelves.remove(name);
+    }
+
+    pub fn delete(&mut self, sha: &str) -> Result<()> {
         self.db.execute("DELETE FROM contents WHERE sha256=?", [sha])?;
         Ok(())
     }
@@ -212,7 +228,7 @@ impl Index {
         for id in unused.iter().filter(|id| !self.pins.contains_key(id)) {
             tx.prepare_cached("DELETE FROM chunks WHERE id=?")?.execute([id])?;
         }
-        tx.execute("UPDATE packs SET doomed=1 WHERE NOT EXISTS (SELECT 1 FROM chunks WHERE pack=packs.id)", [])?;
+        doom_empty(&tx, &self.shelves)?;
         tx.commit()?;
         Ok(())
     }
@@ -230,26 +246,39 @@ impl Index {
 
     /// Packs in which more than half is waste.
     pub fn wasteful(&self) -> Result<Vec<i64>> {
-        let sql = "SELECT id FROM packs WHERE NOT doomed AND size > 2 * (SELECT TOTAL(stored) FROM chunks WHERE pack=packs.id)";
-        Ok(self.db.prepare_cached(sql)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
+        self.packs("size > 2 * (SELECT TOTAL(stored) FROM chunks WHERE pack=packs.id)", 0)
+    }
+
+    /// Packs that take less than that, without the wasteful ones.
+    pub fn small(&self, size: u64) -> Result<Vec<i64>> {
+        self.packs("size < ? AND size <= 2 * (SELECT TOTAL(stored) FROM chunks WHERE pack=packs.id)", size)
+    }
+
+    /// Those that meet a condition, which may take one number, and nobody is adding to.
+    fn packs(&self, condition: &str, number: u64) -> Result<Vec<i64>> {
+        let mut query = self.db.prepare(&format!("SELECT id, name FROM packs WHERE NOT doomed AND {condition}"))?;
+        let numbers = &[number][..query.parameter_count()];
+        let found = query.query_map(rusqlite::params_from_iter(numbers), |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let found = found.collect::<rusqlite::Result<Vec<(i64, String)>>>()?;
+        Ok(found.into_iter().filter(|(_, name)| !self.shelves.contains(name)).map(|(id, _)| id).collect())
     }
 
     pub fn in_pack(&self, pack: i64) -> Result<Vec<i64>> {
         Ok(self.db.prepare_cached("SELECT id FROM chunks WHERE pack=? ORDER BY start")?.query_map([pack], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Points the chunks of `old` that were copied to their new place. Those that changed
-    /// place or were forgotten in the meantime stay as they are.
-    pub fn moved(&mut self, old: i64, new: &[(i64, Place)]) -> Result<()> {
-        let Some((_, first)) = new.first() else { return Ok(()) };
+    /// Points the chunks that were copied to their new place; each one comes with the pack it
+    /// was in. Those that changed place or were forgotten in the meantime stay as they are.
+    pub fn moved(&mut self, new: &[(i64, i64, Place)]) -> Result<()> {
+        let Some((_, _, first)) = new.first() else { return Ok(()) };
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let total = new.iter().map(|(_, p)| p.stored as u64).sum::<u64>();
+        let total = new.iter().map(|(_, _, p)| p.stored as u64).sum::<u64>();
         tx.execute("INSERT INTO packs (name, size) VALUES (?, ?)", params![first.pack, total])?;
         let pack = tx.last_insert_rowid();
-        for (id, p) in new {
-            tx.execute("UPDATE chunks SET pack=?, start=? WHERE id=? AND pack=?", params![pack, p.start, id, old])?;
+        for (old, id, p) in new {
+            tx.prepare_cached("UPDATE chunks SET pack=?, start=? WHERE id=? AND pack=?")?.execute(params![pack, p.start, id, old])?;
         }
-        tx.execute("UPDATE packs SET doomed=1 WHERE NOT EXISTS (SELECT 1 FROM chunks WHERE pack=packs.id)", [])?;
+        doom_empty(&tx, &self.shelves)?;
         tx.commit()?;
         Ok(())
     }
@@ -262,4 +291,16 @@ impl Index {
     pub fn has_pack(&self, name: &str) -> Result<bool> {
         Ok(self.db.query_row("SELECT EXISTS (SELECT 1 FROM packs WHERE name=?)", [name], |r| r.get(0))?)
     }
+}
+
+/// Marks for removal the packs without chunks, except those somebody is adding to.
+fn doom_empty(tx: &Connection, shelves: &HashSet<String>) -> Result<()> {
+    let empty: Vec<(i64, String)> = {
+        let mut query = tx.prepare_cached("SELECT id, name FROM packs WHERE NOT doomed AND NOT EXISTS (SELECT 1 FROM chunks WHERE pack=packs.id)")?;
+        query.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?
+    };
+    for (id, _) in empty.iter().filter(|(_, name)| !shelves.contains(name)) {
+        tx.prepare_cached("UPDATE packs SET doomed=1 WHERE id=?")?.execute([id])?;
+    }
+    Ok(())
 }

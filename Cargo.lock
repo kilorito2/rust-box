@@ -1276,6 +1276,10 @@ name = "rustbox-flags"
 version = "0.11.0"
 
 [[package]]
+name = "rustbox-flush"
+version = "0.11.0"
+
+[[package]]
 name = "rustbox-host"
 version = "0.11.0"
 dependencies = [
@@ -1353,6 +1357,7 @@ dependencies = [
  "rand",
  "rusqlite",
  "rustbox-api",
+ "rustbox-flush",
  "rustbox-testutil",
  "sha2",
  "thiserror",
@@ -1390,6 +1395,7 @@ dependencies = [
  "rand",
  "rusqlite",
  "rustbox-api",
+ "rustbox-flush",
  "rustbox-testutil",
  "rustbox-vault",
  "sha2",

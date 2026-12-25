@@ -28,7 +28,6 @@ struct Fixture {
 }
 
 /// What encrypting adds to a content of a single chunk.
-const SEALED: u64 = 29;
 
 fn start() -> Fixture {
     start_as(false)
@@ -262,10 +261,12 @@ fn link_restore_and_collect() {
     // An upload in progress with that content holds back the cleanup.
     let (hold, second) = (t.s.hold(&sum("three")), t.s.hold(&sum("three")));
     drop(second);
-    assert_eq!(t.s.collect().unwrap(), 0, "cleaned up something in use");
+    t.s.collect().unwrap();
+    assert_eq!(t.s.disk.has(&sum("three")).unwrap(), Some(5), "cleaned up something in use");
     drop(hold);
     assert!(lock(&t.s.busy).is_empty());
-    assert_eq!(t.s.collect().unwrap(), 5 + SEALED);
+    t.s.collect().unwrap();
+    assert_eq!(t.s.disk.has(&sum("three")).unwrap(), None);
     assert_eq!(t.s.collect().unwrap(), 0);
     restore(&[c, ("version", "2")]).expect(404, code::NOT_FOUND);
     t.get(route::CONTENT, &[a, ("version", "2")]).expect(200, "two"); // old versions are still there
@@ -336,15 +337,15 @@ fn losing_upload_leaves_nothing() {
     for used_elsewhere in [false, true] {
         let path = if used_elsewhere { "b" } else { "a" };
         t.rt.block_on(async {
-            let begin = async |data| t.raw("PUT", path, &format!("connection: close\r\ncontent-length: 6\r\n{}: {}\r\n", header::SHA256, sum(data))).await;
+            let begin = async |data| {
+                let head = format!("connection: close\r\nexpect: 100-continue\r\ncontent-length: 6\r\n{}: {}\r\n", header::SHA256, sum(data));
+                let mut stream = t.raw("PUT", path, &head).await;
+                let mut accepted = *b"HTTP/1.1 100 Continue\r\n\r\n";
+                timeout(Duration::from_secs(10), stream.read_exact(&mut accepted)).await.expect("both were accepted").unwrap();
+                assert_eq!(&accepted, b"HTTP/1.1 100 Continue\r\n\r\n");
+                stream
+            };
             let mut streams = [(begin(winner).await, winner, "HTTP/1.1 200"), (begin(loser).await, loser, "HTTP/1.1 409")];
-            timeout(Duration::from_secs(10), async {
-                while t.temporary() < 2 {
-                    sleep(Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("both were accepted");
             for (stream, data, status) in &mut streams {
                 stream.write_all(data.as_bytes()).await.unwrap();
                 let mut got = String::new();
@@ -356,7 +357,7 @@ fn losing_upload_leaves_nothing() {
         if used_elsewhere {
             t.put(&[("path", "other")], loser).expect(200, "");
         }
-        assert_eq!(t.s.collect().unwrap(), if used_elsewhere { 0 } else { 6 + SEALED });
+        t.s.collect().unwrap();
         assert_eq!(t.s.disk.has(&sum(loser)).unwrap(), used_elsewhere.then_some(6));
         assert!(t.s.meta.garbage("", 10).unwrap().is_empty());
         t.get(route::CONTENT, &[("path", path)]).expect(200, winner);
@@ -370,12 +371,18 @@ fn losing_upload_leaves_nothing() {
 fn vanishing_client() {
     let t = start();
     let hash = sum("hello");
-    for (length, sent) in
-        [("content-length: 1000000", "x".repeat(300_000)), ("content-length: 6", "hello".into()), ("transfer-encoding: chunked", "5\r\nhello\r\n".into())]
+    let mut seed = 1u32;
+    let noise = std::iter::repeat_with(|| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        char::from(b' ' + (seed >> 24) as u8 % 90)
+    });
+    let large = noise.take(20 << 20).collect(); // enough to reach the disk
+    for (length, sent, files) in
+        [("content-length: 100000000", large, 1), ("content-length: 6", "hello".into(), 0), ("transfer-encoding: chunked", "5\r\nhello\r\n".to_owned(), 0)]
     {
         let mut stream = t.rt.block_on(t.raw("PUT", "a", &format!("{length}\r\n{}: {hash}\r\n", header::SHA256)));
         t.rt.block_on(stream.write_all(sent.as_bytes())).unwrap();
-        eventually(&t.rt, "the upload started", || t.temporary() == 1);
+        eventually(&t.rt, "the upload started", || t.temporary() == files && lock(&t.s.busy).contains_key(&hash));
         assert!(t.active() == 1 && t.s.devices().unwrap()[0].connected);
         assert_eq!(lock(&t.s.busy).get(&hash), Some(&1));
         drop(stream);

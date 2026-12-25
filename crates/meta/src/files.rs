@@ -1,3 +1,4 @@
+use anyhow::Context;
 use rusqlite::{Connection, OptionalExtension, Params, Row, params};
 use rustbox_api::{Changes, Entry, FileList, History, HistoryRow, Status, key};
 
@@ -136,7 +137,7 @@ impl Store {
     /// Predicts whether `put` would accept the write, to avoid receiving a large file for
     /// nothing. The decision that counts is `put`'s, inside the transaction.
     pub fn check_put(&self, w: &Write) -> Result<()> {
-        self.tx(|tx| check_put(tx, w, self.sealed).map(drop))
+        check_put(&self.db(), w, self.sealed).map(drop)
     }
 
     /// Records a new version if the current one is still `base`. Repeating the same upload
@@ -262,6 +263,11 @@ impl Store {
         );
         let page = trim(entries(&db, sql, [since, one_more(limit)])?, limit);
         let latest_seq = page.files.last().map_or(latest, |e| latest.max(e.seq));
+        // A device that learned of a change wouldn't notice if a power cut undid it and
+        // another one took its number.
+        let commit = self.log.last();
+        drop(db);
+        self.log.wait(commit).context("write the database")?;
         Ok(Changes { server_id: self.id.clone(), latest_seq, changes: page.files, has_more: page.more })
     }
 

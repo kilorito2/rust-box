@@ -61,8 +61,7 @@ impl Store {
     /// Lists a content that was stored but may not have been recorded, so the cleanup
     /// looks at it. Listing one that is in use does no harm.
     pub fn discard(&self, sha: &str) -> Result<()> {
-        self.db().execute("INSERT OR IGNORE INTO garbage VALUES (?)", [sha])?;
-        Ok(())
+        self.tx(|tx| Ok(tx.execute("INSERT OR IGNORE INTO garbage VALUES (?)", [sha]).map(drop)?))
     }
 
     /// Tells whether any recoverable version uses that content.
@@ -72,7 +71,6 @@ impl Store {
 
     /// Takes a content out of `garbage`, because it was removed or is in use.
     pub fn collected(&self, sha: &str) -> Result<()> {
-        self.db().execute("DELETE FROM garbage WHERE sha256=?", [sha])?;
-        Ok(())
+        self.tx(|tx| Ok(tx.execute("DELETE FROM garbage WHERE sha256=?", [sha]).map(drop)?))
     }
 }

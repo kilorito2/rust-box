@@ -11,6 +11,7 @@ data-encoding = "2.11.1"
 rand = "0.10.5"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 rustbox-api = { path = "../api" }
+rustbox-flush = { path = "../flush" }
 sha2 = "0.11.3"
 thiserror = "2.0.24"
 time = "0.3.55"

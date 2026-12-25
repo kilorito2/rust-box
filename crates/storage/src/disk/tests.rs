@@ -225,11 +225,13 @@ fn starting_finishes_or_discards() {
 #[test]
 fn dropping_an_upload_leaves_no_trace() {
     let (dir, _, d) = new();
-    let mut u = d.upload(&sum(b"hello")).unwrap();
-    u.write(b"hello").unwrap();
-    assert_eq!(temporary(&dir), 1);
-    drop(u);
-    assert_eq!((temporary(&dir), d.has(&sum(b"hello")).unwrap()), (0, None));
+    for (data, files) in [(b"hello".to_vec(), 0), (noise(4 * MAX_CHUNK), 1)] {
+        let mut u = d.upload(&sum(&data)).unwrap();
+        u.write(&data).unwrap();
+        assert_eq!(temporary(&dir), files);
+        drop(u);
+        assert_eq!((temporary(&dir), d.has(&sum(&data)).unwrap()), (0, None));
+    }
 }
 
 #[test]
@@ -431,4 +433,69 @@ fn hands_over_chunks() {
     d.delete(&sha).unwrap();
     d.tidy().unwrap();
     assert_eq!(d.stored().unwrap(), 0, "something was left pinned");
+}
+
+/// Many small contents take few files, and the cleanup treats those like any other.
+#[test]
+fn small_contents_share_a_file() {
+    let (dir, key, d) = new();
+    let small: Vec<Vec<u8>> = (0..200).map(|_| noise(2_000)).collect();
+    thread::scope(|s| {
+        for some in small.chunks(25) {
+            s.spawn(|| some.iter().for_each(|data| drop(put(&d, data))));
+        }
+    });
+    let all_there = |d: &Disk, of: &[Vec<u8>]| of.iter().all(|data| read(d, &sum(data)).unwrap() == *data);
+    assert!(all_there(&d, &small));
+    assert_eq!((files(&dir.join("packs")).len(), temporary(&dir)), (1, 0));
+    drop(d);
+
+    let d = Disk::new(&dir, &key).unwrap();
+    assert!(all_there(&d, &small));
+    for data in &small[..150] {
+        d.delete(&sum(data)).unwrap();
+    }
+    assert!(d.tidy().unwrap() > 250_000);
+    assert!(all_there(&d, &small[150..]));
+    assert_eq!(files(&dir.join("packs")).len(), 1);
+    assert_eq!(space(&dir), d.stored().unwrap());
+    for data in &small[150..] {
+        d.delete(&sum(data)).unwrap();
+    }
+    d.tidy().unwrap();
+    assert_eq!(space(&dir), 0);
+}
+
+/// Versions before the shelf left a file for each content.
+#[test]
+fn gathers_small_packs() {
+    let (dir, _, d) = new();
+    let small: Vec<Vec<u8>> = (0..40).map(|_| noise(2_000)).collect();
+    for data in &small {
+        put(&d, data);
+        d.store.clear_shelf();
+    }
+    assert_eq!(files(&dir.join("packs")).len(), 40);
+    d.tidy().unwrap();
+    assert_eq!(files(&dir.join("packs")).len(), 3);
+    assert!(small.iter().all(|data| read(&d, &sum(data)).unwrap() == *data));
+}
+
+/// What a cut leaves at the end of a shared file harms nobody, and it can be removed even
+/// if nothing was ever recorded in it.
+#[test]
+fn an_interrupted_shelf() {
+    let (dir, key, d) = new();
+    let sha = put(&d, b"hello");
+    let mut file = OpenOptions::new().append(true).open(&files(&dir.join("packs"))[0]).unwrap();
+    file.write_all(b"half a chunk").unwrap();
+    drop((file, d));
+    let d = Disk::new(&dir, &key).unwrap();
+    assert_eq!(read(&d, &sha).unwrap(), b"hello");
+    d.store.shelf().unwrap();
+    drop(d);
+    let d = Disk::new(&dir, &key).unwrap();
+    d.delete(&sha).unwrap();
+    d.tidy().unwrap();
+    assert_eq!((space(&dir), files(&dir.join("packs")).len()), (0, 0));
 }

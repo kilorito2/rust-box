@@ -16,6 +16,7 @@ use std::time::Duration;
 use anyhow::Context;
 use data_encoding::BASE32_NOPAD;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use rustbox_flush::Wal;
 use time::OffsetDateTime;
 
 /// What can go wrong; the HTTP layer tells the variants apart.
@@ -94,6 +95,9 @@ CREATE TABLE invites (secret_hash BLOB PRIMARY KEY, expires_at INTEGER NOT NULL)
 pub struct Store {
     /// SQLite has a single writer: with one connection there is no SQLITE_BUSY.
     db: Mutex<Connection>,
+    /// What makes the changes survive a power cut: SQLite doesn't wait for the disk, and
+    /// that way several changes can wait together.
+    log: Wal,
     id: String,
     sealed: bool,
     now: Box<dyn Fn() -> OffsetDateTime + Send + Sync>,
@@ -113,7 +117,7 @@ impl Store {
         let mut db = Connection::open_with_flags(path, flags)?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
-        db.pragma_update(None, "synchronous", "FULL")?;
+        db.pragma_update(None, "synchronous", "NORMAL")?;
         db.pragma_update(None, "foreign_keys", true)?;
         if sealed {
             in_tx(&mut db, mark_sealed)?;
@@ -122,7 +126,9 @@ impl Store {
         db.execute("INSERT OR IGNORE INTO settings VALUES ('server_id', ?)", [random_text()])?;
         let id = db.query_row("SELECT value FROM settings WHERE name='server_id'", [], |r| r.get(0))?;
         let sealed = db.query_row("SELECT EXISTS (SELECT 1 FROM settings WHERE name='sealed')", [], |r| r.get(0))?;
-        Ok(Store { db: Mutex::new(db), id, sealed, now: Box::new(OffsetDateTime::now_utc) })
+        let log = Wal::new(path);
+        log.wait(log.wrote()).context("write the database")?;
+        Ok(Store { db: Mutex::new(db), log, id, sealed, now: Box::new(OffsetDateTime::now_utc) })
     }
 
     /// Whether the files are encrypted end to end.
@@ -140,8 +146,17 @@ impl Store {
         self.db.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Commits what `f` does, or undoes all of it if it fails. When it returns, the change
+    /// is safe on the disk, and so is everything `f` saw.
     fn tx<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        in_tx(&mut self.db(), f)
+        let (out, commit) = {
+            let mut db = self.db();
+            let before = db.total_changes();
+            let out = in_tx(&mut db, f)?;
+            (out, if db.total_changes() == before { self.log.last() } else { self.log.wrote() })
+        };
+        self.log.wait(commit).context("write the database")?;
+        Ok(out)
     }
 
     /// The current time in Unix milliseconds, which is how times are stored.

@@ -3,22 +3,34 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use data_encoding::HEXLOWER;
 use rustbox_api::valid_sha256;
+use rustbox_flush::Wal;
 use rustbox_vault::{Cipher, Cutter, Cutting, Name};
 use sha2::{Digest, Sha256};
 
 use crate::index::{Index, Part, Place};
+use crate::shelf::Shelf;
 use crate::{Error, Key, Result};
 
 const TEMP_PREFIX: &str = "upload-";
 
 /// How much is read at a time.
 const PIECE: usize = 1 << 20;
+
+/// New chunks that take up to this, all together, go to the shelf.
+const SMALL: usize = 1 << 20;
+
+/// Smaller packs than that, once there are this many, are put together during the cleanup.
+/// Versions before the shelf left one for each content.
+const MANY_SMALL: usize = 16;
+
+/// How many chunks are read at once.
+const AT_ONCE: usize = 4;
 
 /// A content-addressed store in a local folder. The key is the SHA-256 in hexadecimal, so
 /// a content never changes or gets overwritten.
@@ -31,6 +43,9 @@ struct Store {
     dir: PathBuf,
     cipher: Cipher,
     index: Mutex<Index>,
+    /// What makes the changes to the index survive a power cut.
+    log: Wal,
+    shelf: Mutex<Option<Arc<Shelf>>>,
 }
 
 impl Disk {
@@ -38,8 +53,9 @@ impl Disk {
     pub fn new(dir: &Path, key: &Key) -> Result<Disk> {
         create_dir(&dir.join("tmp"))?;
         let cipher = Cipher::store(key);
-        let index = Index::open(&dir.join("index.db"), &cipher.check)?;
-        let store = Store { dir: dir.to_owned(), cipher, index: Mutex::new(index) };
+        let path = dir.join("index.db");
+        let index = Index::open(&path, &cipher.check)?;
+        let store = Store { dir: dir.to_owned(), cipher, index: Mutex::new(index), log: Wal::new(&path), shelf: Mutex::new(None) };
         for f in fs::read_dir(dir.join("tmp"))?.flatten() {
             let file = f.file_name();
             let Some(name) = file.to_str().and_then(|n| n.strip_prefix(TEMP_PREFIX)) else { continue };
@@ -56,7 +72,7 @@ impl Disk {
     pub fn upload(&self, sha: &str) -> Result<Upload> {
         check(sha)?;
         let cutting = Cutting::new(&self.store.cipher.cutter);
-        Ok(Upload { sha: sha.to_owned(), hash: Sha256::new(), size: 0, cutting, parts: Vec::new(), intake: Intake::new(&self.store)? })
+        Ok(Upload { sha: sha.to_owned(), hash: Sha256::new(), size: 0, cutting, parts: Vec::new(), intake: Intake::new(&self.store) })
     }
 
     /// How contents are cut here, so that others can do it the same way.
@@ -82,7 +98,7 @@ impl Disk {
     /// they can check them.
     pub fn assemble(&self, sha: &str, list: &[(Name, bool)], opaque: bool) -> Result<Assembly> {
         check(sha)?;
-        let mut intake = Intake::new(&self.store)?;
+        let mut intake = Intake::new(&self.store);
         let mut coming = VecDeque::new();
         let mut expected = HashSet::new();
         for (name, comes) in list {
@@ -128,8 +144,11 @@ impl Disk {
     /// The size of a content, if it's stored.
     pub fn has(&self, sha: &str) -> Result<Option<u64>> {
         check(sha)?;
-        if let Some(size) = self.store.index().size(sha)? {
-            return Ok(Some(size));
+        let stored = self.store.index().size(sha)?;
+        if stored.is_some() {
+            // Whoever asks is going to count on it, and it may have been recorded just now.
+            self.store.log.wait(self.store.log.last())?;
+            return Ok(stored);
         }
         match fs::metadata(self.store.whole(sha)) {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -147,7 +166,7 @@ impl Disk {
     /// confirming that no version needs it. The space is freed by [`Disk::tidy`].
     pub fn delete(&self, sha: &str) -> Result<()> {
         check(sha)?;
-        self.store.index().delete(sha)?;
+        self.store.record(|index| index.delete(sha))?;
         match fs::remove_file(self.store.whole(sha)) {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             r => Ok(r?),
@@ -158,11 +177,17 @@ impl Disk {
     /// Returns how much. Two at once would get in each other's way.
     pub fn tidy(&self) -> Result<u64> {
         self.convert()?;
-        self.store.index().sweep()?;
-        let wasteful = self.store.index().wasteful()?;
+        self.store.clear_shelf(); // so that it can be compacted like the rest
+        // The files are removed below, so this has to be safe before.
+        self.store.record(Index::sweep)?;
+        let mut groups: Vec<Vec<i64>> = self.store.index().wasteful()?.into_iter().map(|pack| vec![pack]).collect();
+        let small = self.store.index().small(SMALL as u64)?;
+        if small.len() >= MANY_SMALL {
+            groups.extend(small.chunks(MANY_SMALL).map(<[i64]>::to_vec));
+        }
         let mut added = 0;
-        for pack in wasteful {
-            match self.repack(pack) {
+        for packs in groups {
+            match self.repack(&packs) {
                 Ok(size) => added += size,
                 Err(Error::NoSpace) => return Err(Error::NoSpace),
                 Err(err) => tracing::warn!(%err, "couldn't compact a part of the store"),
@@ -182,19 +207,21 @@ impl Disk {
         Ok(freed.saturating_sub(added))
     }
 
-    /// Copies what is still used of a pack to a new one, as it is. Returns its size.
-    fn repack(&self, old: i64) -> Result<u64> {
+    /// Copies what is still used of some packs to a new one, as it is. Returns its size.
+    fn repack(&self, old: &[i64]) -> Result<u64> {
         let mut pack = Pack::create(&self.store.dir)?;
         let mut moved = Vec::new();
-        let chunks = self.store.index().in_pack(old)?;
-        for id in chunks {
-            let place = self.store.index().place(id)?;
-            let sealed = self.store.sealed(&place)?;
-            let start = pack.add(&sealed)?;
-            moved.push((id, Place { pack: pack.name.clone(), start, ..place }));
+        for old in old {
+            let chunks = self.store.index().in_pack(*old)?;
+            for id in chunks {
+                let place = self.store.index().place(id)?;
+                let sealed = self.store.sealed(&place)?;
+                let start = pack.add(&sealed)?;
+                moved.push((*old, id, Place { pack: pack.name.clone(), start, ..place }));
+            }
         }
         pack.sync()?;
-        self.store.index().moved(old, &moved)?;
+        self.store.record(|index| index.moved(&moved))?;
         let size = pack.size;
         self.store.keep(pack);
         Ok(size)
@@ -247,6 +274,70 @@ impl Store {
     /// A panic half way through a transaction undoes it, so the index is still good.
     fn index(&self) -> MutexGuard<'_, Index> {
         self.index.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Changes the index, and returns once the change is safe on the disk.
+    fn record<T>(&self, change: impl FnOnce(&mut Index) -> Result<T>) -> Result<T> {
+        let (out, commit) = {
+            let mut index = self.index();
+            let out = change(&mut index)?;
+            (out, self.log.wrote())
+        };
+        self.log.wait(commit)?;
+        Ok(out)
+    }
+
+    /// Stores small chunks together with those of other contents. Returns the pack and
+    /// where they start. The pack stays as long as what is returned does.
+    fn shelve(self: &Arc<Self>, data: &[u8]) -> Result<(Held, u64)> {
+        let held = self.shelf()?;
+        match held.shelf().add(data) {
+            Ok(start) => Ok((held, start)),
+            Err(e) => {
+                self.clear_shelf(); // the next one starts over
+                Err(e.into())
+            }
+        }
+    }
+
+    fn shelf(self: &Arc<Self>) -> Result<Held> {
+        let mut current = self.shelf.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(full) = current.take_if(|s| s.is_full()) {
+            self.release(full);
+        }
+        let shelf = match &*current {
+            Some(shelf) => shelf.clone(),
+            None => {
+                let name = new_name();
+                let path = self.pack(&name);
+                path.parent().map_or(Ok(()), create_dir)?;
+                // It's on record before it exists: that way a cut never leaves a file that
+                // nobody knows about.
+                self.record(|index| index.start_shelf(&name))?;
+                match Shelf::create(&path, name.clone()) {
+                    Ok(shelf) => current.insert(Arc::new(shelf)).clone(),
+                    Err(e) => {
+                        self.index().end_shelf(&name);
+                        return Err(e.into());
+                    }
+                }
+            }
+        };
+        Ok(Held { store: self.clone(), shelf: Some(shelf) })
+    }
+
+    fn clear_shelf(&self) {
+        let shelf = self.shelf.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(shelf) = shelf {
+            self.release(shelf);
+        }
+    }
+
+    /// Once nobody is adding to it, the cleanup can deal with it like any other pack.
+    fn release(&self, shelf: Arc<Shelf>) {
+        if let Some(shelf) = Arc::into_inner(shelf) {
+            self.index().end_shelf(&shelf.name);
+        }
     }
 
     /// Where older versions stored a content.
@@ -318,6 +409,7 @@ impl Store {
         if let Err(err) = &result {
             tracing::error!(%err, "the store is damaged; the content can be sent again");
             self.index().damaged(id)?;
+            self.clear_shelf(); // if that's where it was, nothing else should go there
         }
         result
     }
@@ -336,6 +428,31 @@ fn create_dir(dir: &Path) -> io::Result<()> {
     builder.create(dir)
 }
 
+/// Somebody adding to the shelf.
+struct Held {
+    store: Arc<Store>,
+    /// `None` only while it's dropped.
+    shelf: Option<Arc<Shelf>>,
+}
+
+impl Held {
+    fn shelf(&self) -> &Shelf {
+        self.shelf.as_ref().expect("it's there until it's dropped")
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(shelf) = self.shelf.take() {
+            self.store.release(shelf);
+        }
+    }
+}
+
+fn new_name() -> String {
+    format!("{:032x}", rand::random::<u128>())
+}
+
 /// A new file of sealed chunks. Unless it's kept, dropping it removes it.
 struct Pack {
     /// `None` once closed.
@@ -347,7 +464,7 @@ struct Pack {
 
 impl Pack {
     fn create(dir: &Path) -> io::Result<Pack> {
-        let name = format!("{:032x}", rand::random::<u128>());
+        let name = new_name();
         let path = temp(dir, &name);
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
@@ -389,15 +506,19 @@ impl Drop for Pack {
 /// New chunks on their way to the store. Dropping it leaves no trace.
 struct Intake {
     store: Arc<Store>,
-    pack: Pack,
+    /// What was sealed so far, while it's little.
+    small: Vec<u8>,
+    /// The file it goes to once it isn't.
+    pack: Option<Pack>,
+    /// Without the name of the pack, which isn't known until the end.
     new: Vec<Place>,
     /// The chunks that can be counted on and their size. A content may repeat itself.
     seen: HashMap<Name, (Part, u64)>,
 }
 
 impl Intake {
-    fn new(store: &Arc<Store>) -> Result<Intake> {
-        Ok(Intake { store: store.clone(), pack: Pack::create(&store.dir)?, new: Vec::new(), seen: HashMap::new() })
+    fn new(store: &Arc<Store>) -> Intake {
+        Intake { store: store.clone(), small: Vec::new(), pack: None, new: Vec::new(), seen: HashMap::new() }
     }
 
     /// Finds a chunk among those stored and those that just arrived.
@@ -418,11 +539,28 @@ impl Intake {
         }
         let cipher = &self.store.cipher;
         let sealed = if opaque { cipher.seal_as_is(&name, chunk) } else { cipher.seal(&name, chunk) }?;
-        let start = self.pack.add(&sealed)?;
+        let start = self.write(&sealed)?;
         let part = Part::New(self.new.len());
         self.seen.insert(name, (part, chunk.len() as u64));
-        self.new.push(Place { name, pack: self.pack.name.clone(), start, stored: sealed.len(), size: chunk.len() });
+        self.new.push(Place { name, pack: String::new(), start, stored: sealed.len(), size: chunk.len() });
         Ok(part)
+    }
+
+    /// Returns where it was written.
+    fn write(&mut self, sealed: &[u8]) -> io::Result<u64> {
+        if self.pack.is_none() && self.small.len() + sealed.len() <= SMALL {
+            self.small.extend_from_slice(sealed);
+            return Ok((self.small.len() - sealed.len()) as u64);
+        }
+        let pack = match &mut self.pack {
+            Some(pack) => pack,
+            none => {
+                let pack = none.insert(Pack::create(&self.store.dir)?);
+                pack.add(&std::mem::take(&mut self.small))?;
+                pack
+            }
+        };
+        pack.add(sealed)
     }
 
     /// Reads back something it just received or that was stored.
@@ -434,20 +572,35 @@ impl Intake {
             }),
             Part::New(i) => {
                 let place = &self.new[i];
-                Ok(self.store.cipher.open(&place.name, &self.store.sealed(place)?, place.size)?)
+                let sealed = match &self.pack {
+                    Some(pack) => self.store.sealed(&Place { pack: pack.name.clone(), ..place.clone() })?,
+                    None => self.small[place.start as usize..][..place.stored].to_vec(),
+                };
+                Ok(self.store.cipher.open(&place.name, &sealed, place.size)?)
             }
         }
     }
 
-    /// Records the new chunks and, if there is one, the content they are for.
+    /// Records the new chunks and, if there is one, the content they are for. Returns once
+    /// everything is safe on the disk.
     fn commit(mut self, content: Option<(&str, u64, &[Part])>) -> Result<()> {
-        if !self.new.is_empty() {
-            self.pack.sync()?;
+        let mut new = std::mem::take(&mut self.new);
+        let mut own = self.pack.take();
+        let mut held = None;
+        if let Some(pack) = &own {
+            pack.sync()?;
+            new.iter_mut().for_each(|place| place.pack.clone_from(&pack.name));
+        } else if !new.is_empty() {
+            let (shelf, start) = self.store.shelve(&self.small)?;
+            for place in &mut new {
+                place.pack.clone_from(&shelf.shelf().name);
+                place.start += start;
+            }
+            held = Some(shelf);
         }
-        let used = self.store.index().commit(&self.new, content)?;
-        if used {
-            let empty = Pack { file: None, path: PathBuf::new(), name: String::new(), size: 0 };
-            let pack = std::mem::replace(&mut self.pack, empty);
+        let used = self.store.record(|index| index.commit(&new, content))?;
+        drop(held);
+        if let Some(pack) = own.take_if(|_| used) {
             self.store.keep(pack);
         }
         Ok(())
@@ -548,12 +701,20 @@ impl Assembly {
         }
         if !self.opaque {
             let mut whole = true;
-            for part in &parts[self.hashed..] {
-                match self.intake.read(*part) {
-                    Ok(chunk) => self.hash.update(chunk),
-                    // It goes on: that way, all the damage is found at once.
-                    Err(Error::Missing) => whole = false,
-                    Err(e) => return Err(e),
+            // Reading and decrypting take longer than hashing, and can be done several at once.
+            for some in parts[self.hashed..].chunks(2 * AT_ONCE) {
+                let intake = &self.intake;
+                let read: Vec<_> = thread::scope(|s| {
+                    let work: Vec<_> = some.iter().map(|part| s.spawn(|| intake.read(*part))).collect();
+                    work.into_iter().map(|w| w.join().unwrap_or_else(|_| Err(anyhow!("reading a chunk failed").into()))).collect()
+                });
+                for chunk in read {
+                    match chunk {
+                        Ok(chunk) => self.hash.update(chunk),
+                        // It goes on: that way, all the damage is found at once.
+                        Err(Error::Missing) => whole = false,
+                        Err(e) => return Err(e),
+                    }
                 }
             }
             if !whole {
@@ -592,6 +753,8 @@ struct Chunks {
     /// They are pinned.
     chunks: Vec<i64>,
     next: usize,
+    /// Those that follow, on their way from the disk.
+    ahead: VecDeque<JoinHandle<anyhow::Result<Vec<u8>>>>,
     data: Vec<u8>,
     at: usize,
     /// Each chunk goes with its size in front.
@@ -600,7 +763,24 @@ struct Chunks {
 
 impl Chunks {
     fn new(store: &Arc<Store>, chunks: Vec<i64>) -> Self {
-        Self { store: store.clone(), chunks, next: 0, data: Vec::new(), at: 0, framed: false }
+        Self { store: store.clone(), chunks, next: 0, ahead: VecDeque::new(), data: Vec::new(), at: 0, framed: false }
+    }
+
+    /// The next chunk. In a long content, it also starts reading the ones after it.
+    fn read(&mut self) -> Option<anyhow::Result<Vec<u8>>> {
+        while self.chunks.len() > 2 && self.ahead.len() < AT_ONCE {
+            let Some(&id) = self.chunks.get(self.next) else { break };
+            let store = self.store.clone();
+            let Ok(job) = thread::Builder::new().spawn(move || store.chunk(id)) else { break };
+            self.ahead.push_back(job);
+            self.next += 1;
+        }
+        if let Some(job) = self.ahead.pop_front() {
+            return Some(job.join().unwrap_or_else(|_| Err(anyhow!("reading a chunk failed"))));
+        }
+        let id = *self.chunks.get(self.next)?;
+        self.next += 1;
+        Some(self.store.chunk(id))
     }
 }
 
@@ -639,10 +819,9 @@ impl Read for Content {
             Source::Chunks(chunks) => chunks,
         };
         while chunks.at == chunks.data.len() {
-            let Some(id) = chunks.chunks.get(chunks.next) else { return Ok(0) };
-            let chunk = chunks.store.chunk(*id).map_err(io::Error::other)?;
+            let Some(chunk) = chunks.read() else { return Ok(0) };
+            let chunk = chunk.map_err(io::Error::other)?;
             chunks.data = if chunks.framed { [&(chunk.len() as u32).to_le_bytes()[..], &chunk].concat() } else { chunk };
-            chunks.next += 1;
             chunks.at = 0;
         }
         let n = out.len().min(chunks.data.len() - chunks.at);
