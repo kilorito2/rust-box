@@ -100,4 +100,4 @@ All dated 2026-12-24 or 2026-12-25. Status: accepted, except those marked *super
 
 **44. The C runtime goes inside the `.exe`.** Without that, a fresh Windows could ask for a Visual C++ package. The Linux programs use musl for the same reason.
 
-**44. The other computer has 25 seconds to give signs of life.** If it loses power in the middle of a transfer, nobody says the connection is over. The system itself answers the check, so a busy or slow computer isn't cut off.
+**45. The other computer has 25 seconds to give signs of life.** If it loses power in the middle of a transfer, nobody says the connection is over. The system itself answers the check, so a busy or slow computer isn't cut off.
