@@ -17,6 +17,7 @@ use anyhow::{Context, bail, ensure};
 use rustbox_api::{Fingerprint, Invite, valid_host};
 use rustbox_lock::Lock;
 use rustbox_meta::Store;
+pub use rustbox_server::INVITE_TTL;
 use rustbox_server::Server;
 use rustbox_storage::{Disk, Key};
 use rustls::ServerConfig;
@@ -32,9 +33,6 @@ pub use crate::key::NeedsRecovery;
 
 /// The port servers listen on.
 pub const DEFAULT_PORT: u16 = 47600;
-
-/// How long a link code lasts.
-pub const INVITE_TTL: Duration = Duration::from_secs(60 * 60);
 
 /// How often to check whether the data is still being used, and for how long. A busy disk
 /// may take more than ten seconds to confirm a single write.
@@ -70,14 +68,21 @@ impl Host {
     /// Opens the data. Fails with [`rustbox_lock::Error::Held`] among its causes if
     /// another server is using it, and with [`NeedsRecovery`] if the key is missing.
     pub async fn open(dir: &Path) -> anyhow::Result<Host> {
-        let dir = dir.to_owned();
-        spawn_blocking(move || Host::open_now(&dir)).await?
+        Host::open_as(dir, false).await
     }
 
-    fn open_now(dir: &Path) -> anyhow::Result<Host> {
+    /// The same, choosing whether the files of a new data folder are encrypted end to end:
+    /// then this computer only keeps them, without being able to read them. A folder with
+    /// data stays as it was created.
+    pub async fn open_as(dir: &Path, sealed: bool) -> anyhow::Result<Host> {
+        let dir = dir.to_owned();
+        spawn_blocking(move || Host::open_now(&dir, sealed)).await?
+    }
+
+    fn open_now(dir: &Path, sealed: bool) -> anyhow::Result<Host> {
         let lock = lock(dir)?;
         let (tls, fingerprint) = identity(dir).context("read the server identity")?;
-        let meta = Arc::new(Store::open(&dir.join("rustbox.db")).context("open the database")?);
+        let meta = Arc::new(Store::open_as(&dir.join("rustbox.db"), sealed).context("open the database")?);
         let key = key::load(dir)?;
         let disk = match Disk::new(&dir.join("blobs"), &key) {
             Err(rustbox_storage::Error::WrongKey) => return Err(NeedsRecovery.into()),
@@ -103,6 +108,11 @@ impl Host {
     /// What has to be written down to be able to open the history on another computer.
     pub fn recovery_key(&self) -> String {
         self.key.recovery_text()
+    }
+
+    /// Whether the files are encrypted end to end, so nothing here can read them.
+    pub fn is_sealed(&self) -> bool {
+        self.meta.sealed()
     }
 
     /// How devices recognize this server, in hexadecimal.

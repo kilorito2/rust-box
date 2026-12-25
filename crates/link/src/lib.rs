@@ -12,7 +12,7 @@ mod tls;
 
 pub use client::{Changed, Client, HeadTimeout};
 pub use discover::{answer, discover, local_ips};
-pub use pair::{Paired, pair};
+pub use pair::{NeedsKey, Paired, pair};
 pub use tls::{crypto, fingerprint};
 
 use std::io;

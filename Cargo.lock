@@ -1194,6 +1194,8 @@ dependencies = [
  "rustbox-link",
  "rustbox-syncer",
  "rustbox-testutil",
+ "rustbox-vault",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-util",
@@ -1246,6 +1248,7 @@ dependencies = [
  "rustbox-meta",
  "rustbox-syncer",
  "rustbox-testutil",
+ "rustbox-vault",
  "serde",
  "serde_json",
  "subtle",
@@ -1278,7 +1281,6 @@ version = "0.10.0"
 dependencies = [
  "anyhow",
  "bytes",
- "data-encoding",
  "futures-core",
  "http-body-util",
  "hyper",
@@ -1299,7 +1301,6 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1316,6 +1317,7 @@ dependencies = [
  "if-addrs",
  "rcgen",
  "rustbox-api",
+ "rustbox-vault",
  "rustls",
  "serde",
  "serde_json",
@@ -1384,17 +1386,15 @@ name = "rustbox-storage"
 version = "0.10.0"
 dependencies = [
  "anyhow",
- "aws-lc-rs",
  "data-encoding",
- "fastcdc",
  "rand",
  "rusqlite",
  "rustbox-api",
  "rustbox-testutil",
+ "rustbox-vault",
  "sha2",
  "thiserror",
  "tracing",
- "zstd",
 ]
 
 [[package]]
@@ -1430,6 +1430,7 @@ dependencies = [
  "rustbox-server",
  "rustbox-storage",
  "rustbox-testutil",
+ "rustbox-vault",
  "serde",
  "serde_json",
  "sha2",
@@ -1444,6 +1445,24 @@ dependencies = [
 [[package]]
 name = "rustbox-testutil"
 version = "0.10.0"
+
+[[package]]
+name = "rustbox-vault"
+version = "0.10.0"
+dependencies = [
+ "anyhow",
+ "aws-lc-rs",
+ "data-encoding",
+ "fastcdc",
+ "rand",
+ "rustbox-api",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "windows-sys 0.61.2",
+ "zstd",
+]
 
 [[package]]
 name = "rusticata-macros"

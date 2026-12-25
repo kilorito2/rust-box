@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rustbox_vault::MAX_CHUNK;
+
 use super::*;
 
 fn sum(data: &[u8]) -> String {
@@ -65,7 +67,7 @@ fn new() -> (rustbox_testutil::TestDir, Key, Disk) {
 #[test]
 fn stores_and_returns() {
     let (dir, _, d) = new();
-    for data in [&b""[..], b"hello", &noise(MIN_CHUNK), &noise(MAX_CHUNK * 2 + 1), &vec![0; 9 << 20]] {
+    for data in [&b""[..], b"hello", &noise(256 << 10), &noise(MAX_CHUNK * 2 + 1), &vec![0; 9 << 20]] {
         for _ in 0..2 {
             put(&d, data); // idempotent
         }
@@ -292,4 +294,141 @@ fn everything_at_once() {
     d.tidy().unwrap();
     assert_eq!((space(&dir), temporary(&dir)), (0, 0));
     assert!(d.store.index().read(&sum(b"x")).unwrap().is_none());
+}
+
+/// Cuts `data` as the store does.
+fn cut(d: &Disk, data: &[u8]) -> Vec<(Name, Vec<u8>)> {
+    let (mut cutting, mut chunks) = (Cutting::new(d.cutter()), Vec::new());
+    let mut add = |c: &[u8]| {
+        chunks.push((d.cutter().name(c), c.to_vec()));
+        Ok::<_, Error>(())
+    };
+    cutting.push(data, &mut add).unwrap();
+    cutting.finish(&mut add).unwrap();
+    chunks
+}
+
+/// Sends a content in chunks, only those that `sends` chooses.
+fn assemble(d: &Disk, sha: &str, chunks: &[(Name, Vec<u8>)], sends: impl Fn(usize) -> bool) -> Result<u64> {
+    let list: Vec<_> = chunks.iter().enumerate().map(|(i, (name, _))| (*name, sends(i))).collect();
+    let mut a = d.assemble(sha, &list, false)?;
+    for (i, (_, chunk)) in chunks.iter().enumerate() {
+        if sends(i) {
+            a.add(chunk)?;
+        }
+    }
+    assert_eq!(a.left(), 0);
+    a.finish()
+}
+
+#[test]
+fn receives_only_what_changed() {
+    let (dir, _, d) = new();
+    let mut data = noise(12 << 20);
+    put(&d, &data);
+    data[6 << 20] ^= 1;
+    let (sha, chunks) = (sum(&data), cut(&d, &data));
+    let names: Vec<_> = chunks.iter().map(|c| c.0).collect();
+    let missing = d.missing(&names).unwrap();
+    assert!((1..=2).contains(&missing.len()), "{missing:?}");
+    let before = space(&dir);
+    assert!(matches!(assemble(&d, &sha, &chunks, |_| false), Err(Error::Missing)));
+    assert_eq!(assemble(&d, &sha, &chunks, |i| missing.contains(&i)).unwrap(), data.len() as u64);
+    assert_eq!(read(&d, &sha).unwrap(), data);
+    assert!(space(&dir) - before <= 9 << 20 && temporary(&dir) == 0);
+    assert!(d.missing(&names).unwrap().is_empty());
+    assert_eq!(assemble(&d, &sha, &chunks, |_| false).unwrap(), data.len() as u64, "sending it again does no harm");
+}
+
+#[test]
+fn chunks_have_to_be_the_declared_ones() {
+    let (dir, _, d) = new();
+    let data = noise(3 << 20);
+    let (sha, mut chunks) = (sum(&data), cut(&d, &data));
+    assert!(matches!(assemble(&d, &sum(b"other"), &chunks, |_| true), Err(Error::HashMismatch)));
+    chunks[0].1[5] ^= 1;
+    assert!(matches!(assemble(&d, &sha, &chunks, |_| true), Err(Error::HashMismatch)));
+    assert!(d.has(&sha).unwrap().is_none() && temporary(&dir) == 0);
+
+    // Encrypted by a device, they can't be checked here.
+    let name = [9; 32];
+    let mut a = d.assemble(&sha, &[(name, true), (name, false), (name, true)], true).unwrap();
+    assert_eq!(a.left(), 1, "a repeated chunk only comes once");
+    a.add(b"who knows").unwrap();
+    assert!(a.add(b"more").is_err());
+    let mut a = d.assemble(&sha, &[(name, true), (name, false)], true).unwrap();
+    a.add(b"who knows").unwrap();
+    assert_eq!(a.finish().unwrap(), 18);
+    assert_eq!(read(&d, &sha).unwrap(), b"who knowswho knows");
+}
+
+#[test]
+fn an_interrupted_upload_goes_on() {
+    let (dir, _, d) = new();
+    let data = noise(8 << 20);
+    let (sha, chunks) = (sum(&data), cut(&d, &data));
+    let list: Vec<_> = chunks.iter().map(|c| (c.0, true)).collect();
+    let mut a = d.assemble(&sha, &list, false).unwrap();
+    for (_, chunk) in &chunks[..3] {
+        a.add(chunk).unwrap();
+    }
+    a.salvage().unwrap();
+    assert!(d.has(&sha).unwrap().is_none());
+    assert_eq!(assemble(&d, &sha, &chunks, |i| i >= 3).unwrap(), data.len() as u64);
+    assert_eq!(read(&d, &sha).unwrap(), data);
+
+    // If nobody comes back for them, they go away.
+    let (other, size) = (noise(3 << 20), space(&dir));
+    let chunks = cut(&d, &other);
+    let mut a = d.assemble(&sum(&other), &chunks.iter().map(|c| (c.0, true)).collect::<Vec<_>>(), false).unwrap();
+    a.add(&chunks[0].1).unwrap();
+    a.salvage().unwrap();
+    assert!(space(&dir) > size);
+    d.tidy().unwrap();
+    assert_eq!(space(&dir), size);
+}
+
+/// What was taken for granted may turn out to be damaged: then it has to come too.
+#[test]
+fn damage_is_found_when_assembling() {
+    let (dir, _, d) = new();
+    let mut data = noise(5 << 20);
+    put(&d, &data);
+    let pack = files(&dir.join("packs")).remove(0);
+    let mut raw = fs::read(&pack).unwrap();
+    raw[100] ^= 1;
+    fs::write(&pack, raw).unwrap();
+    let last = data.len() - 1;
+    data[last] ^= 1;
+    let (sha, chunks) = (sum(&data), cut(&d, &data));
+    let names: Vec<_> = chunks.iter().map(|c| c.0).collect();
+    let missing = d.missing(&names).unwrap();
+    assert!(matches!(assemble(&d, &sha, &chunks, |i| missing.contains(&i)), Err(Error::Missing)));
+    let again = d.missing(&names).unwrap();
+    assert_eq!(again, [0], "what did arrive wasn't kept");
+    assemble(&d, &sha, &chunks, |i| again.contains(&i)).unwrap();
+    assert_eq!(read(&d, &sha).unwrap(), data);
+}
+
+#[test]
+fn hands_over_chunks() {
+    let (_dir, _, d) = new();
+    let data = vec![0; 9 << 20]; // the same chunk over and over
+    let sha = put(&d, &data);
+    let all = |mut c: Content| {
+        let mut out = Vec::new();
+        c.read_to_end(&mut out).unwrap();
+        out
+    };
+    let names = d.open(&sha).unwrap().names().unwrap().unwrap();
+    assert_eq!(names.len(), 3);
+    let framed = |chunk: &[u8]| [&(chunk.len() as u32).to_le_bytes()[..], chunk].concat();
+    let (big, small) = (framed(&data[..4 << 20]), framed(&data[..1 << 20]));
+    assert!(all(d.chunks(&[names[2], names[0]]).unwrap()) == [&small[..], &big].concat());
+    assert!(all(d.open(&sha).unwrap().framed(b"head".to_vec(), true)) == [b"head", &big[..], &small].concat());
+    assert_eq!(all(d.open(&sha).unwrap().framed(b"head".to_vec(), false)), b"head");
+    assert!(matches!(d.chunks(&[names[0], [1; 32]]), Err(Error::Missing)));
+    d.delete(&sha).unwrap();
+    d.tidy().unwrap();
+    assert_eq!(d.stored().unwrap(), 0, "something was left pinned");
 }

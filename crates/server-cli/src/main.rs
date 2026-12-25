@@ -20,13 +20,22 @@ struct Options {
     public: String,
     keep: u32,
     codes: usize,
+    plain: bool,
     show_key: bool,
     recover: bool,
 }
 
 fn main() -> ExitCode {
-    let mut o =
-        Options { addr: format!("127.0.0.1:{DEFAULT_PORT}"), data: "data".into(), public: String::new(), keep: 0, codes: 0, show_key: false, recover: false };
+    let mut o = Options {
+        addr: format!("127.0.0.1:{DEFAULT_PORT}"),
+        data: "data".into(),
+        public: String::new(),
+        keep: 0,
+        codes: 0,
+        plain: false,
+        show_key: false,
+        recover: false,
+    };
     let (mut keep, mut codes) = ("0".to_owned(), "0".to_owned());
     Flags::new()
         .text("addr", &mut o.addr, "address to listen on")
@@ -34,8 +43,9 @@ fn main() -> ExitCode {
         .text("keep", &mut keep, "days to keep deleted files and earlier versions (0 = forever)")
         .text("codes", &mut codes, "how many link codes to show at startup")
         .text("public", &mut o.public, "public address (name:port) to add to the codes")
-        .switch("key", &mut o.show_key, "show the recovery key of the stored history and finish")
-        .switch("recover", &mut o.recover, "read a recovery key from the standard input, use it to open the history, and finish")
+        .switch("plain", &mut o.plain, "when the data folder is created, let this server read the files instead of encrypting them end to end")
+        .switch("key", &mut o.show_key, "show the recovery key of the data folder and finish")
+        .switch("recover", &mut o.recover, "read a recovery key from the standard input, use it to open the data folder, and finish")
         .parse();
     (o.keep, o.codes) = (number("keep", &keep), number("codes", &codes));
     tracing_subscriber::fmt().with_writer(io::stderr).with_ansi(io::stderr().is_terminal()).init();
@@ -65,11 +75,19 @@ async fn run(o: &Options) -> anyhow::Result<()> {
         let mut key = String::new();
         io::stdin().read_line(&mut key)?;
         Host::recover(data, key.parse()?).await?;
-        eprintln!("The history can be opened again.");
+        eprintln!("The data folder can be opened again.");
         return Ok(());
     }
-    let host = Host::open(data).await?;
+    let host = Host::open_as(data, !o.plain).await?;
+    if host.is_sealed() {
+        eprintln!("The files are encrypted end to end: only your devices can read them, with a key that this server never sees.");
+    } else {
+        eprintln!("The files aren't encrypted end to end: whoever controls this server can read them.");
+    }
     if o.show_key {
+        if host.is_sealed() {
+            eprintln!("This key opens the data folder. To read the files, the recovery key that your devices show is needed too.");
+        }
         println!("{}", host.recovery_key());
         host.close().await;
         return Ok(());
@@ -86,6 +104,9 @@ async fn run(o: &Options) -> anyhow::Result<()> {
 async fn serve(host: &Host, o: &Options) -> anyhow::Result<()> {
     host.listen(&o.addr).await?;
     let extra: Vec<_> = Some(o.public.clone()).filter(|p| !p.is_empty()).into_iter().collect();
+    if o.codes > 0 && host.is_sealed() && !host.server.devices()?.is_empty() {
+        eprintln!("These codes don't carry the key of the files: they also need the recovery key. Those created on a linked device don't.");
+    }
     for _ in 0..o.codes {
         println!("{}", host.invite(&addresses(&o.addr), &extra).await?);
     }

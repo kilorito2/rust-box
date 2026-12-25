@@ -36,7 +36,7 @@ async fn status(p: &Paired, hosts: &[String]) -> Result<u16, Error> {
 }
 
 async fn paired(h: &Host) -> Paired {
-    pair(&h.invite(&[LOCAL.into()], &[]).await.unwrap(), "Laptop").await.unwrap()
+    pair(&h.invite(&[LOCAL.into()], &[]).await.unwrap(), "Laptop", None).await.unwrap()
 }
 
 fn held(r: &anyhow::Result<Host>) -> bool {
@@ -61,10 +61,10 @@ async fn pair_and_pin() {
     let h = start(&dir).await;
     assert!(held(&Host::open(&dir).await), "two servers on the same data");
     let code = h.invite(&[LOCAL.into()], &[]).await.unwrap();
-    let p = pair(&code, "Laptop").await.unwrap();
+    let p = pair(&code, "Laptop", None).await.unwrap();
     assert_eq!((p.name.as_str(), &p.fingerprint), ("Laptop", &h.fingerprint()));
     assert_eq!(status(&p, &p.hosts).await.unwrap(), 200);
-    assert!(pair(&code, "Another").await.is_err(), "the code worked twice");
+    assert!(pair(&code, "Another", None).await.is_err(), "the code worked twice");
 
     // Another server at a known address: it doesn't get the key and the next one is tried.
     let impostor = start(&other).await;

@@ -12,7 +12,8 @@ use std::{fs, io};
 use anyhow::{Context, anyhow, bail};
 use rustbox_host::{Host, NeedsRecovery};
 use rustbox_link::{Changed, Client, Paired};
-use rustbox_syncer::{Error as SyncError, Handle, Phase, Syncer};
+use rustbox_syncer::{Error as SyncError, Handle, Phase, Syncer, View};
+use rustbox_vault::Key;
 use serde_json::Value;
 use tokio::sync::{Notify, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock};
 use tokio_util::sync::CancellationToken;
@@ -30,6 +31,8 @@ const ALREADY_SET: &str = "this device is already set up";
 const NOT_SET: &str = "this device isn't set up yet";
 const BAD_NAME: &str = "the device name can have letters, numbers, spaces, dots and dashes, up to 40 characters";
 const CLOSING: &str = "the program is closing";
+const NOT_HERE: &str = "that is done from the device that stores the files";
+const LOST_KEY: &str = "this account can't read the key of your files anymore: type the recovery key";
 
 /// Everything except the panel. It doesn't own the runtime: tasks hold on to it.
 pub struct Core {
@@ -56,6 +59,8 @@ pub struct Running {
     tasks: TaskTracker,
     /// To talk to the server.
     pub client: Option<Client>,
+    /// The same, if the files are encrypted end to end.
+    pub view: Option<View>,
     wake: Notify,
     /// Reading it keeps the server from being closed meanwhile.
     host: Arc<RwLock<Option<Host>>>,
@@ -78,7 +83,8 @@ pub struct Now {
 pub struct Trouble {
     pub phase: Phase,
     pub folder_missing: bool,
-    /// The stored history can't be opened without its recovery key.
+    /// The stored history, or the files that are encrypted end to end, can't be opened
+    /// without the recovery key.
     pub needs_key: bool,
     pub text: String,
 }
@@ -201,21 +207,29 @@ impl Core {
             Role::Host => (vec![local_addr(cfg.port)], None),
             Role::Member => (cfg.link.hosts.clone(), Some(self.remember_hosts(cfg.link.token.clone()))),
         };
-        let (client, trouble) = match Client::new(&hosts, &cfg.link.fingerprint, changed) {
-            Ok(client) => (Some(client), None),
-            Err(err) => (None, Some(Trouble::new(format!("{err:#}")))),
+        let vault = cfg.vault();
+        let (client, trouble) = match (Client::new(&hosts, &cfg.link.fingerprint, changed), &vault) {
+            (Ok(_), Err(err)) => {
+                error!(err = format!("{err:#}"), "the key of the files can't be read");
+                (None, Some(Trouble { needs_key: true, ..Trouble::new(LOST_KEY.into()) }))
+            }
+            (Ok(client), Ok(_)) => (Some(client), None),
+            (Err(err), _) => (None, Some(Trouble::new(format!("{err:#}")))),
         };
+        let vault = vault.ok().flatten();
+        let view = client.clone().zip(vault.clone()).map(|(client, key)| View::new(client, cfg.link.token.clone(), key));
         let run = Arc::new(Running {
             stop: CancellationToken::new(),
             tasks: TaskTracker::new(),
             client: client.clone(),
+            view,
             wake: Notify::new(),
             host: Arc::default(),
             now: Mutex::new(Now { trouble, ..Now::default() }),
             summary: Mutex::new(None),
         });
         if let Some(client) = client {
-            run.tasks.spawn(self.clone().supervise_sync(run.clone(), client).instrument(info_span!("sync")));
+            run.tasks.spawn(self.clone().supervise_sync(run.clone(), client, vault).instrument(info_span!("sync")));
         }
         if cfg.role == Role::Host {
             run.tasks.spawn(self.clone().supervise_host(run.clone()).instrument(info_span!("server")));
@@ -315,7 +329,7 @@ impl Core {
     }
 
     /// Keeps syncing going and retries it if it falls over.
-    async fn supervise_sync(self: Arc<Self>, run: Arc<Running>, client: Client) {
+    async fn supervise_sync(self: Arc<Self>, run: Arc<Running>, client: Client, vault: Option<Key>) {
         while !run.stop.is_cancelled() {
             let cfg = self.config();
             if cfg.paused {
@@ -326,7 +340,7 @@ impl Core {
                 run.rest(Duration::from_secs(1), true).await; // the server is still being opened
                 continue;
             }
-            let result = self.sync(&run, &cfg, client.clone()).await;
+            let result = self.sync(&run, &cfg, client.clone(), vault.clone()).await;
             if let Err(err) = result
                 && !run.stop.is_cancelled()
             {
@@ -337,10 +351,12 @@ impl Core {
     }
 
     /// Syncs until it's stopped or paused, or something fails.
-    async fn sync(self: &Arc<Self>, run: &Running, cfg: &Config, client: Client) -> Result<(), SyncError> {
+    async fn sync(self: &Arc<Self>, run: &Running, cfg: &Config, client: Client, vault: Option<Key>) -> Result<(), SyncError> {
         let mut options = rustbox_syncer::Config::new(cfg.dir.clone().into(), client, cfg.link.token.clone(), cfg.link.name.clone());
         options.must_exist = !cfg.fresh;
         options.trash_days = cfg.days();
+        options.vault = vault;
+        options.nearby = cfg.role == Role::Host;
         let mut syncer = match guard(Syncer::open(options)).await {
             Ok(syncer) => syncer,
             Err(err) => {
@@ -426,13 +442,15 @@ impl Core {
         Ok((dir, data))
     }
 
-    /// Links this device to another one that stores the files.
-    pub async fn setup_member(self: Arc<Self>, dir: String, code: String, name: String) -> anyhow::Result<()> {
+    /// Links this device to another one that stores the files. `key` is the recovery key,
+    /// if it's needed and it doesn't come in the code.
+    pub async fn setup_member(self: Arc<Self>, dir: String, code: String, name: String, key: String) -> anyhow::Result<()> {
         let _turn = self.setup.lock().await;
         if self.config().role != Role::Unset {
             bail!(ALREADY_SET);
         }
         let (core, wanted) = (self.clone(), name.clone());
+        let key = if key.trim().is_empty() { None } else { Some(key.parse()?) };
         // The folder goes before the code, which only works once.
         let (dir, missing) = blocking(move || {
             let dir = check_folder(&dir, &[&core.home])?;
@@ -445,8 +463,8 @@ impl Core {
         })
         .await?;
         // It can take a while: closing the program doesn't wait for the other device.
-        let paired = self.closing.run_until_cancelled(guard(rustbox_link::pair(&code, &name))).await;
-        let link = match paired.unwrap_or_else(|| Err(anyhow!(CLOSING))) {
+        let paired = self.closing.run_until_cancelled(guard(rustbox_link::pair(&code, &name, key))).await;
+        let mut link = match paired.unwrap_or_else(|| Err(anyhow!(CLOSING))) {
             Ok(link) => link,
             Err(err) => {
                 if missing {
@@ -457,7 +475,8 @@ impl Core {
                 bail!(err.to_string()); // the detail is only for the log
             }
         };
-        self.save(move |c| *c = Config { role: Role::Member, dir: text(&dir), fresh: true, link, ..Config::default() }).await?;
+        let vault_key = link.vault.take().map(|key| key.protect()).transpose()?.unwrap_or_default();
+        self.save(move |c| *c = Config { role: Role::Member, dir: text(&dir), fresh: true, link, vault_key, ..Config::default() }).await?;
         self.start();
         Ok(())
     }
@@ -544,21 +563,34 @@ impl Core {
                 return Ok((run, host));
             }
         }
-        bail!("that is done from the device that stores the files")
+        bail!(NOT_HERE)
     }
 
-    /// What to write down to be able to open the history on another computer.
+    /// The way to files that are encrypted end to end. There, any device can do what
+    /// otherwise takes the one that stores them.
+    pub fn view(&self) -> Option<View> {
+        self.running()?.view.clone()
+    }
+
+    /// What to write down to be able to open the history, or the files that are encrypted
+    /// end to end, on another computer.
     pub async fn recovery_key(&self) -> anyhow::Result<String> {
+        if let Some(key) = self.config().vault()? {
+            return Ok(key.recovery_text());
+        }
         Ok(self.need_host().await?.1.recovery_key())
     }
 
     /// Opens the history again with its recovery key, if this computer can't on its own.
     pub async fn recover(self: Arc<Self>, key: String) -> anyhow::Result<()> {
         let _turn = self.setup.lock().await;
-        let key = key.parse()?;
+        let key: Key = key.parse()?;
         let cfg = self.config();
+        if cfg.role == Role::Member && !cfg.vault_key.is_empty() {
+            return self.recover_vault(&cfg, key).await;
+        }
         if cfg.role != Role::Host {
-            bail!("that is done from the device that stores the files");
+            bail!(NOT_HERE);
         }
         self.stop().await;
         let recovered = Host::recover(Path::new(&cfg.data_dir), key).await;
@@ -566,8 +598,23 @@ impl Core {
         recovered
     }
 
+    /// Saves the key of the files again, once the server confirms that it's the one.
+    async fn recover_vault(self: &Arc<Self>, cfg: &Config, key: Key) -> anyhow::Result<()> {
+        let client = Client::new(&cfg.link.hosts, &cfg.link.fingerprint, None)?;
+        View::new(client, cfg.link.token.clone(), key.clone()).status().await?;
+        let protected = key.protect()?;
+        self.stop().await;
+        let saved = self.save(move |c| c.vault_key = protected).await;
+        self.start();
+        saved
+    }
+
     /// Generates a code to link another device.
     pub async fn invite(self: Arc<Self>) -> anyhow::Result<String> {
+        if let Some(view) = self.view() {
+            let link = self.config().link;
+            return view.invite(&link.hosts, &link.fingerprint).await;
+        }
         let (_run, host) = self.need_host().await?;
         let cfg = self.config();
         if !cfg.lan {
@@ -584,6 +631,9 @@ impl Core {
 
     /// Unlinks a device.
     pub async fn remove_device(self: Arc<Self>, id: i64) -> anyhow::Result<()> {
+        if let Some(view) = self.view() {
+            return view.unlink(id).await;
+        }
         let (_run, host) = self.need_host().await?;
         let (server, meta, own) = (host.server.clone(), host.meta.clone(), self.config().link.name);
         blocking(move || {
@@ -601,6 +651,9 @@ impl Core {
     /// Permanently removes one deleted file, or all of them if `path` is "". Returns how
     /// much space it freed.
     pub async fn empty_trash(self: Arc<Self>, path: String) -> anyhow::Result<u64> {
+        if let Some(view) = self.view() {
+            return view.empty_trash(&path).await;
+        }
         let (run, host) = self.need_host().await?;
         let meta = host.meta.clone();
         blocking(move || Ok(meta.empty_trash(&path)?)).await?;
@@ -656,7 +709,7 @@ async fn register(host: &Host, name: String) -> anyhow::Result<(u16, Paired)> {
     blocking(move || {
         let port = free_port()?;
         let (device, token) = meta.add_device(&name)?;
-        Ok((port, Paired { name: device.name, token, hosts: Vec::new(), fingerprint }))
+        Ok((port, Paired { name: device.name, token, hosts: Vec::new(), fingerprint, vault: None }))
     })
     .await
 }

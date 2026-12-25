@@ -3,6 +3,7 @@ use std::{env, fs, io};
 
 use anyhow::{Context, anyhow, bail};
 use rustbox_link::Paired;
+use rustbox_vault::Key;
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -37,6 +38,9 @@ pub struct Config {
     #[serde(rename(serialize = "keepDays", deserialize = "keepdays"))]
     pub keep_days: i64,
     pub link: Paired,
+    /// The key of the files, if they are encrypted end to end, as [`Key::protect`] leaves it.
+    #[serde(rename(serialize = "vaultKey", deserialize = "vaultkey"), skip_serializing_if = "String::is_empty")]
+    pub vault_key: String,
 
     // Only when it stores the files.
     #[serde(rename(serialize = "dataDir", deserialize = "datadir"), skip_serializing_if = "String::is_empty")]
@@ -69,6 +73,12 @@ impl Config {
 
     pub fn save(&self, file: &Path) -> io::Result<()> {
         write_file(file, &serde_json::to_vec_pretty(self)?)
+    }
+
+    /// The key of the files, if they are encrypted end to end. It fails if this account can
+    /// no longer read it.
+    pub fn vault(&self) -> anyhow::Result<Option<Key>> {
+        if self.vault_key.is_empty() { Ok(None) } else { Key::unprotect(&self.vault_key).map(Some) }
     }
 
     /// The days as the server and the client want them: anything below 1 is forever.
@@ -266,7 +276,7 @@ mod tests {
             r#"{"role":"host","dir":"C:\\a \u0026 b","fresh":true,"paused":true,"keepDays":30,"later":{"x":null},
             "link":{"name":"Home PC","token":"t","hosts":null,"fingerprint":"ff"},"dataDir":"D:\\data","port":47600,"lan":true,"publicHost":"a:1"}"#,
         );
-        let link = Paired { name: "Home PC".into(), token: "t".into(), hosts: vec![], fingerprint: "ff".into() };
+        let link = Paired { name: "Home PC".into(), token: "t".into(), hosts: vec![], fingerprint: "ff".into(), vault: None };
         let want = Config {
             role: Role::Host,
             dir: r"C:\a & b".into(),
@@ -274,6 +284,7 @@ mod tests {
             paused: true,
             keep_days: 30,
             link,
+            vault_key: String::new(),
             data_dir: r"D:\data".into(),
             port: 47600,
             lan: true,
@@ -301,6 +312,19 @@ mod tests {
         assert_eq!(names(&Config::default()), "dir fresh keepDays link paused role");
         let full = Config { data_dir: "d".into(), port: 1, lan: true, public_host: "a:1".into(), ..Default::default() };
         assert_eq!(names(&full), "dataDir dir fresh keepDays lan link paused port publicHost role");
+    }
+
+    #[test]
+    fn the_key_of_the_files() {
+        let dir = rustbox_testutil::dir();
+        let file = dir.join("config.json");
+        let key = Key::random();
+        assert_eq!(Config::default().vault().unwrap(), None);
+        let config = Config { role: Role::Member, vault_key: key.protect().unwrap(), ..Default::default() };
+        config.save(&file).unwrap();
+        let read = Config::load(&file).unwrap();
+        assert_eq!((&read, read.vault().unwrap()), (&config, Some(key)));
+        assert!(Config { vault_key: "dpapi:AAAA".into(), ..Default::default() }.vault().is_err());
     }
 
     #[test]

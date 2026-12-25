@@ -41,7 +41,7 @@ const CONTENT_POLICY: &str =
 const LOCKED: &str = "Open the panel from the program's icon.";
 const USED: &str = "That link was already used. Open the panel from the program's icon.";
 
-type Body = UnsyncBoxBody<Bytes, hyper::Error>;
+type Body = UnsyncBoxBody<Bytes, io::Error>;
 
 const GETS: [&str; 5] = ["/api/state", "/api/files", "/api/versions", "/api/trash", "/api/history"];
 const POSTS: [&str; 18] = [
@@ -123,6 +123,8 @@ struct Input {
     data_dir: String,
     name: String,
     code: String,
+    /// A recovery key.
+    key: String,
     #[serde(rename = "keepdays")]
     keep_days: Option<i64>,
     start: String,
@@ -290,6 +292,17 @@ impl Panel {
             "/api/history" => (route::HISTORY, &["days", "offset"]),
             _ => bail!("unknown route"),
         };
+        if let Some(view) = self.core.view() {
+            let get = |name| rustbox_api::param(query, name);
+            let list = match route {
+                "/api/files" if !get("q").is_empty() => view.search(&get("q")).await,
+                "/api/files" => view.list(&get("folder")).await,
+                "/api/versions" => view.versions(&get("path")).await,
+                "/api/trash" => view.trash().await,
+                _ => return view.history(&[("days", &get("days")), ("offset", &get("offset"))]).await,
+            };
+            return Ok(serde_json::to_value(list?)?);
+        }
         let values: Vec<_> = names.iter().map(|name| (*name, rustbox_api::param(query, name))).collect();
         let params: Vec<_> = values.iter().filter(|(_, v)| !v.is_empty()).map(|(name, v)| (*name, v.as_str())).collect();
         self.core.ask(Method::GET, remote, &params).await
@@ -304,7 +317,7 @@ impl Panel {
                 if i.role == "host" {
                     core.setup_host(i.dir, i.data_dir, i.name, i.keep_days.unwrap_or(0), i.code).await?;
                 } else {
-                    core.setup_member(i.dir, i.code, i.name).await?;
+                    core.setup_member(i.dir, i.code, i.name, i.key).await?;
                 }
             }
             "/api/pick-folder" => {
@@ -314,7 +327,10 @@ impl Panel {
             }
             "/api/restore" => {
                 let i = input?;
-                let restored = core.ask(Method::POST, route::RESTORE, &[("path", &i.path), ("version", &i.version.to_string())]).await;
+                let restored = match core.view() {
+                    Some(view) => view.restore(&i.path, i.version).await.and_then(|e| Ok(serde_json::to_value(e)?)),
+                    None => core.ask(Method::POST, route::RESTORE, &[("path", &i.path), ("version", &i.version.to_string())]).await,
+                };
                 core.sync_now();
                 return restored;
             }
@@ -384,17 +400,11 @@ impl Panel {
         let Some(ticket) = ticket.filter(|t| Instant::now() <= t.until) else {
             return plain(StatusCode::GONE, "The download expired. Go back to the panel and ask for it again.");
         };
-        let version = ticket.version.to_string();
-        let mut params = vec![("path", ticket.path.as_str())];
-        if ticket.version > 0 {
-            params.push(("version", &version));
-        }
-        let from = match guard(self.core.request(Method::GET, route::CONTENT, &params)).await {
-            Ok(from) => from,
+        let (length, body) = match guard(self.content(&ticket)).await {
+            Ok(content) => content,
             Err(err) => return plain(StatusCode::BAD_GATEWAY, &format!("{err:#}")),
         };
-        let length = from.headers().get(header::CONTENT_LENGTH).cloned();
-        let mut res = Response::new(from.into_body().boxed_unsync());
+        let mut res = Response::new(body);
         let headers = res.headers_mut();
         headers.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
         if let Some(length) = length {
@@ -404,6 +414,24 @@ impl Panel {
             headers.insert(header::CONTENT_DISPOSITION, value);
         }
         res
+    }
+}
+
+impl Panel {
+    /// The content of a file and its size, if it's known.
+    async fn content(&self, ticket: &Ticket) -> anyhow::Result<(Option<HeaderValue>, Body)> {
+        if let Some(view) = self.core.view() {
+            let (size, body) = view.content(&ticket.path, ticket.version).await?;
+            return Ok((Some(size.into()), body));
+        }
+        let version = ticket.version.to_string();
+        let mut params = vec![("path", ticket.path.as_str())];
+        if ticket.version > 0 {
+            params.push(("version", &version));
+        }
+        let from = self.core.request(Method::GET, route::CONTENT, &params).await?;
+        let length = from.headers().get(header::CONTENT_LENGTH).cloned();
+        Ok((length, from.into_body().map_err(io::Error::other).boxed_unsync()))
     }
 }
 

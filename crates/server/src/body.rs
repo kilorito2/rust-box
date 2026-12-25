@@ -51,11 +51,17 @@ pub fn json(status: StatusCode, v: &impl Serialize) -> serde_json::Result<Respon
 
 /// Sends the first `size` bytes of a content. While one piece travels it reads the next.
 pub fn file(file: Content, size: u64) -> Body {
-    FileBody { left: size, reading: (size > 0).then(|| read(file, size)) }.boxed_unsync()
+    FileBody { left: Some(size), reading: (size > 0).then(|| read(file, size)) }.boxed_unsync()
+}
+
+/// Sends a content to the end, without announcing how long it is.
+pub fn stream(file: Content) -> Body {
+    FileBody { left: None, reading: Some(read(file, CHUNK)) }.boxed_unsync()
 }
 
 struct FileBody {
-    left: u64,
+    /// `None` if it isn't known.
+    left: Option<u64>,
     reading: Option<JoinHandle<io::Result<(Bytes, Content)>>>,
 }
 
@@ -63,9 +69,6 @@ fn read(mut file: Content, left: u64) -> JoinHandle<io::Result<(Bytes, Content)>
     spawn_blocking(move || {
         let mut data = Vec::with_capacity(left.min(CHUNK) as usize);
         (&mut file).take(left.min(CHUNK)).read_to_end(&mut data)?;
-        if data.is_empty() {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the content is shorter than recorded"));
-        }
         Ok((data.into(), file))
     })
 }
@@ -86,19 +89,27 @@ impl HttpBody for FileBody {
                 return Poll::Ready(Some(Err(err)));
             }
         };
-        self.left = self.left.saturating_sub(data.len() as u64);
-        if self.left > 0 {
-            self.reading = Some(read(file, self.left));
+        match &mut self.left {
+            None if data.is_empty() => return Poll::Ready(None),
+            None => self.reading = Some(read(file, CHUNK)),
+            Some(_) if data.is_empty() => {
+                tracing::error!("a content is shorter than recorded");
+                return Poll::Ready(Some(Err(io::ErrorKind::UnexpectedEof.into())));
+            }
+            Some(left) => {
+                *left = left.saturating_sub(data.len() as u64);
+                self.reading = (*left > 0).then(|| read(file, *left));
+            }
         }
         Poll::Ready(Some(Ok(Frame::data(data))))
     }
 
     fn is_end_stream(&self) -> bool {
-        self.left == 0
+        self.left == Some(0)
     }
 
     fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.left)
+        self.left.map_or_else(SizeHint::default, SizeHint::with_exact)
     }
 }
 

@@ -3,10 +3,9 @@
 
 mod disk;
 mod index;
-mod key;
 
-pub use disk::{Content, Disk, Upload};
-pub use key::{BadKey, Key};
+pub use disk::{Assembly, Content, Disk, Upload};
+pub use rustbox_vault::{BadKey, Cutter, Key, Name};
 
 use std::io;
 
@@ -17,6 +16,9 @@ pub enum Error {
     HashMismatch,
     #[error("content not found")]
     NotFound,
+    /// A chunk that was taken for granted isn't there, or is damaged.
+    #[error("part of the content is missing")]
+    Missing,
     #[error("the server's disk is full")]
     NoSpace,
     #[error("the key doesn't open this store")]

@@ -106,14 +106,20 @@ function confirmBox(title, text, yes, fn, danger = true) {
   dialog.showModal();
 }
 
+// Where the files are encrypted end to end the server is nobody's computer, so any device
+// can link others, unlink them and empty the trash.
+const manages = () => Boolean(state.host || state.vault);
+
 // The recovery key, to write it down. It's only shown when asked for.
 async function showKey() {
   const { key } = await post("/api/recovery-key");
   const box = h("textarea", { readOnly: true, value: key, "aria-label": "Recovery key" });
   dialog.replaceChildren(h("h2", {}, "Recovery key"),
-    h("p", {}, "Earlier versions and deleted files are stored encrypted, and this computer opens them on its own. If Windows is reinstalled or you move the main copy to another computer, only this key can open them."),
+    h("p", {}, state.vault
+      ? "Your files leave this device already encrypted with this key, and the server never gets it. Your linked devices have it. If you lose them all, only this key can open what is on the server."
+      : "Earlier versions and deleted files are stored encrypted, and this computer opens them on its own. If Windows is reinstalled or you move the main copy to another computer, only this key can open them."),
     h("div", { class: "code" }, box),
-    h("p", { class: "hint" }, "Print it or keep it in a password manager, not only on this computer. Nobody can recover it for you, and anyone who has it can read the main copy."),
+    h("p", { class: "hint" }, `Print it or keep it in a password manager, not only on this computer. Nobody can recover it for you, and anyone who has it can read ${state.vault ? "your files" : "the main copy"}.`),
     h("div", { class: "actions" }, button("Copy the key", async () => { await navigator.clipboard.writeText(key); notice("Key copied."); }),
       button("I saved it", async () => { await post("/api/settings", { keySaved: true }); dialog.close(); notice("Setting saved."); await refresh(); }, "main")));
   dialog.showModal();
@@ -121,13 +127,18 @@ async function showKey() {
 
 let typedKey = ""; // survives a redraw
 function lockedStore() {
+  const vault = Boolean(state.vault);
   const key = h("textarea", { id: "recovery", value: typedKey, spellcheck: false, autocomplete: "off", oninput: () => { typedKey = key.value; } });
   return h("section", { class: "warning" },
     h("h2", {}, "The recovery key is needed"),
-    h("p", {}, "This computer can't open the main copy, which is encrypted. It happens after reinstalling Windows or copying the folder from another computer. The files in your folder are still there and work as usual."),
+    h("p", {}, vault
+      ? "This computer can't read the key of your files anymore. It can happen after reinstalling Windows or resetting its password. The files in your folder are still there, but they don't sync until you type it."
+      : "This computer can't open the main copy, which is encrypted. It happens after reinstalling Windows or copying the folder from another computer. The files in your folder are still there and work as usual."),
     h("label", { htmlFor: "recovery" }, "Recovery key"), key,
-    h("div", { class: "actions" }, button("Open the main copy", async () => { await post("/api/recover", { code: key.value }); typedKey = ""; notice("The main copy is open again."); await refresh(); }, "main")),
-    h("p", { class: "soft small" }, "If you don't have it, disconnect this device in Settings and set it up again, choosing another place for the main copy. Your current files are kept, but not the earlier versions or the trash."));
+    h("div", { class: "actions" }, button(vault ? "Use this key" : "Open the main copy", async () => { await post("/api/recover", { code: key.value }); typedKey = ""; notice(vault ? "Your files sync again." : "The main copy is open again."); await refresh(); }, "main")),
+    h("p", { class: "soft small" }, vault
+      ? "Any of your other devices shows it in Settings. You can also disconnect this one in Settings and link it again with a code created on another device."
+      : "If you don't have it, disconnect this device in Settings and set it up again, choosing another place for the main copy. Your current files are kept, but not the earlier versions or the trash."));
 }
 
 const open = (what, path = "") => post("/api/open", { what, path });
@@ -165,7 +176,7 @@ function setupView() {
         h("button", { type: "button", onclick: () => { wizard = "host"; draw(true); } },
           h("strong", {}, "On this device"), "It's the first one you're setting up. Pick the one that stays on the longest: the others sync while it's on."),
         h("button", { type: "button", onclick: () => { wizard = "member"; draw(true); } },
-          h("strong", {}, "On another device I already have"), "You already installed Rust Box on another computer and want to add this one. You'll need a code.")),
+          h("strong", {}, "On another device I already have"), "You already installed Rust Box on another computer, or set up a server, and want to add this one. You'll need a code.")),
     ];
   }
   const isHost = wizard === "host";
@@ -178,12 +189,13 @@ function setupView() {
     submit.textContent = isHost ? "Getting ready…" : "Connecting…";
     failure.replaceChildren();
     try {
-      await post("/api/setup", { role: wizard, dir: v("dir"), name: v("name").trim(), dataDir: v("data"), code: v(isHost ? "key" : "code"), keepDays: Number(v("keep")) });
+      await post("/api/setup", { role: wizard, dir: v("dir"), name: v("name").trim(), dataDir: v("data"), code: v(isHost ? "key" : "code"), key: v("secret"), keepDays: Number(v("keep")) });
       wizard = "";
       location.hash = "#home";
       await refresh();
     } catch (err) { // stays visible: it explains what to check
       failure.replaceChildren(h("p", { class: "warning" }, sentence(err.message)));
+      if (!isHost && err.message.includes("recovery key")) form.querySelector("details").open = true;
       failure.scrollIntoView({ block: "nearest" });
     } finally {
       submit.disabled = false;
@@ -193,7 +205,7 @@ function setupView() {
   form.append(...[
     !isHost && [h("label", { htmlFor: "code" }, "Link code"),
       h("textarea", { id: "code", required: true, spellcheck: false, autocomplete: "off" }),
-      h("p", { class: "hint" }, "On the device that stores the files, go to Devices and choose \"Link another device\". Both have to be on the same network.")],
+      h("p", { class: "hint" }, "On the device that stores the files, go to Devices and choose \"Link another device\". Both have to be on the same network. If it's a server, it shows the code when it starts.")],
     folderField("dir", "Folder to sync", lastDir || s.dir, "If it doesn't exist, it's created. If it already has files, they join the others: nothing is deleted."),
     h("label", { htmlFor: "name" }, "Name of this device"),
     h("input", { type: "text", id: "name", value: s.name, required: true, maxLength: 40 }),
@@ -204,6 +216,10 @@ function setupView() {
         h("label", { htmlFor: "key" }, "Recovery key"),
         h("textarea", { id: "key", spellcheck: false, autocomplete: "off" }),
         h("p", { class: "hint" }, "Only if you chose a main copy that already exists and comes from another computer."))],
+    !isHost && h("details", {}, h("summary", {}, "I have a recovery key"),
+      h("label", { htmlFor: "secret" }, "Recovery key"),
+      h("textarea", { id: "secret", spellcheck: false, autocomplete: "off" }),
+      h("p", { class: "hint" }, "Only for files that are encrypted end to end, when the code comes from the server and not from one of your devices.")),
     h("div", { class: "actions" }, h("button", { class: "main" }, isHost ? "Start" : "Connect"),
       h("button", { type: "button", onclick: () => { wizard = ""; draw(true); } }, "Back")),
     failure,
@@ -231,7 +247,7 @@ const seen = (d) => d.name === state.device ? "this device" : d.isConnected ? "c
 const verb = (e) => e.isDeleted ? "deleted" : e.version === 1 ? "added" : "changed";
 
 function homeView() {
-  const { sync, server, host } = state;
+  const { sync, server, host, vault } = state;
   const [head, text] = headline();
   const busy = !state.paused && ["syncing", "starting"].includes(sync.phase);
   return [
@@ -253,10 +269,12 @@ function homeView() {
       h("h2", {}, plural(sync.problems.length, "file not synced", "files not synced")),
       h("ul", { class: "plain-list" }, sync.problems.slice(0, 20).map((p) => h("li", {}, h("strong", {}, p.path), ": " + p.reason))),
       h("p", { class: "soft small" }, "It will be retried automatically.")),
-    host && host.needsKey && lockedStore(),
-    host && host.storedBytes > 0 && !host.isKeySaved && h("section", { class: "callout" },
+    (host ?? vault)?.needsKey && lockedStore(),
+    (vault ? !vault.needsKey && !vault.isKeySaved : host?.storedBytes > 0 && !host.isKeySaved) && h("section", { class: "callout" },
       h("h2", {}, "Save your recovery key"),
-      h("p", {}, "The main copy is encrypted. Keep its key somewhere safe, in case you ever have to reinstall Windows."),
+      h("p", {}, vault
+        ? "Your files are encrypted before they leave your devices, and the server can't read them. Keep their key somewhere safe: if you lose all your devices, nobody can recover the files without it."
+        : "The main copy is encrypted. Keep its key somewhere safe, in case you ever have to reinstall Windows."),
       h("div", { class: "actions" }, button("See the key", showKey))),
     host && host.freeBytes >= 0 && host.freeBytes < 5 * 1024 ** 3 && h("section", { class: "warning" },
       h("h2", {}, "Running out of space"),
@@ -466,7 +484,7 @@ async function trashView() {
   return [title(files.length ? "Deleted files" : "Nothing deleted", files.length ? files.length.toLocaleString("en-US") + (hasMore ? "+" : "") : ""),
     h("p", {}, "Whatever is deleted on any of your devices stays here. ", state.host
       ? state.keepDays ? `It's removed automatically after ${state.keepDays} days.` : "It isn't removed until you decide to."
-      : "To remove it for good, use the device that stores the files."),
+      : state.vault ? "You can remove it for good from any of them. The server may also have a time limit." : "To remove it for good, use the device that stores the files."),
     files.length ? [
       h("div", { class: "actions" },
         button("Restore all", () => confirmBox("Restore all", `${plural(files.length, "file goes", "files go")} back to the folder (${size(total)}).`, "Restore all", async () => {
@@ -475,12 +493,12 @@ async function trashView() {
           notice(failed ? `Couldn't restore ${plural(failed, "file", "files")}.` : "Everything was restored.", failed > 0);
           await draw(true);
         }, false)),
-        state.host && button("Empty the trash", () => confirmBox("Empty the trash", `This permanently removes ${hasMore ? "all deleted files" : plural(files.length, "file", "files")} and their earlier versions. It can't be undone.`, "Remove forever", () => wipe({ all: true }, "The trash is empty now.")), "danger")),
+        manages() && button("Empty the trash", () => confirmBox("Empty the trash", `This permanently removes ${hasMore ? "all deleted files" : plural(files.length, "file", "files")} and their earlier versions. It can't be undone.`, "Remove forever", () => wipe({ all: true }, "The trash is empty now.")), "danger")),
       h("div", { class: "table" }, h("table", {}, head(["File"], ["Size", "num"], ["Deleted", "date"], [""]),
         h("tbody", {}, files.map((f) => h("tr", {}, h("td", { class: "path" }, f.path, h("br"), h("span", { class: "soft small" }, "Deleted by " + f.client)),
           h("td", { class: "num" }, size(f.size)), h("td", { class: "date" }, when(f.modifiedAt)),
           h("td", { class: "end" }, button("Restore", async () => { await restore(f); notice(`Restored ${base(f.path)}.`); await draw(true); }, "plain"),
-            state.host && button("Remove", () => confirmBox("Remove forever", `${f.path} is removed with all its versions. It can't be undone.`, "Remove forever", () => wipe({ path: f.path }, "Removed.")), "plain danger")))))))]
+            manages() && button("Remove", () => confirmBox("Remove forever", `${f.path} is removed with all its versions. It can't be undone.`, "Remove forever", () => wipe({ path: f.path }, "Removed.")), "plain danger")))))))]
       : h("p", { class: "empty" }, "The trash is empty."),
     h("p", { class: "hint" }, "This device also keeps its own copy of whatever other devices deleted or replaced. ", button("Open that folder", () => open("trash"), "plain")),
   ];
@@ -492,17 +510,17 @@ async function newCode() {
   const { code, minutes } = await post("/api/invite");
   const box = h("textarea", { readOnly: true, value: code, "aria-label": "Link code" });
   dialog.replaceChildren(h("h2", {}, "Link another device"),
-    h("ol", {}, h("li", {}, "Install Rust Box on the other device and choose \"On another device I already have\"."), h("li", {}, "Paste this code. You can send it to yourself by chat or email.")),
+    h("ol", {}, h("li", {}, "Install Rust Box on the other device and choose \"On another device I already have\"."), h("li", {}, state.vault ? "Paste this code. It carries the key of your files: send it through something private, like a password manager or an encrypted chat, not by email." : "Paste this code. You can send it to yourself by chat or email.")),
     h("div", { class: "code" }, box),
-    h("p", { class: "hint" }, `It works for one device and expires in ${minutes === 60 ? "an hour" : minutes + " minutes"}. Don't share it with anyone else: it gives access to all your files.`),
+    h("p", { class: "hint" }, `It works for one device and expires in ${minutes === 60 ? "an hour" : minutes + " minutes"}. Don't share it with anyone else: it gives access to all your files${state.vault ? ", and the key in it doesn't expire" : ""}.`),
     h("div", { class: "actions" }, h("button", { type: "button", onclick: () => dialog.close() }, "Done"),
       button("Copy the code", async () => { await navigator.clipboard.writeText(code); notice("Code copied."); }, "main")));
   dialog.showModal();
 }
 
 function devicesView() {
-  const { host, server } = state;
-  const link = () => host.lan ? newCode() : confirmBox("Allow other devices to connect",
+  const { host, server, vault } = state;
+  const link = () => vault || host.lan ? newCode() : confirmBox("Allow other devices to connect",
     "This device will accept connections from your network, always encrypted and only from the ones you link. If Windows asks about network access, choose \"Allow\".", "Allow and create the code", async () => {
       await post("/api/settings", { lan: true });
       for (let i = 0; ; i++) { // the server restarts and takes a moment
@@ -513,20 +531,21 @@ function devicesView() {
     }, false);
   const list = devices(), on = list.filter((d) => d.isConnected || d.name === state.device).length;
   return [title(server ? plural(on, "connected", "connected") : "Offline", server && `of ${list.length}`),
-    h("p", {}, host ? "This device stores the main copy. The others sync while it's on." : "To add or remove devices, use the one that stores the files."),
+    h("p", {}, host ? "This device stores the main copy. The others sync while it's on."
+      : vault ? "The files are on a server that can't read them: only these devices have the key." : "To add or remove devices, use the one that stores the files."),
     blockedBox(),
-    host && h("div", { class: "actions" }, button("Link another device", link, "main")),
+    manages() && h("div", { class: "actions" }, button("Link another device", link, "main")),
     server ? h("ul", { class: "devices" }, list.map((d) => h("li", { class: "card" }, dot(d.name, d.isConnected || d.name === state.device), h("strong", {}, d.name), h("span", { class: "note" }, seen(d)),
-        host && d.name !== state.device && button("Unlink", () => confirmBox(`Unlink ${d.name}`,
-          "It stops syncing right away. The files it already has stay on that device.", "Unlink", async () => { await post("/api/devices/remove", { id: d.id }); notice(`${d.name} was unlinked.`); await refresh(); }), "plain danger"))))
+        manages() && d.name !== state.device && button("Unlink", () => confirmBox(`Unlink ${d.name}`,
+          "It stops syncing right away. The files it already has stay on that device" + (vault ? ", and so does their key." : "."), "Unlink", async () => { await post("/api/devices/remove", { id: d.id }); notice(`${d.name} was unlinked.`); await refresh(); }), "plain danger"))))
       : h("p", { class: "empty" }, "Can't reach the device that stores the files."),
   ];
 }
 
-// --- Ajustes
+// --- Settings
 
 function settingsView() {
-  const { host } = state;
+  const { host, vault } = state;
   const save = (body, done) => act(async () => { await post("/api/settings", body()); notice(done); await refresh(); });
   const keep = keepSelect("keep", state.keepDays);
   keep.addEventListener("change", () => {
@@ -549,6 +568,8 @@ function settingsView() {
       host && [h("br"), "Main copy: ", h("strong", {}, host.dataDir), host.storedBytes !== null && `, ${size(host.storedBytes)}`, host.freeBytes >= 0 && ` (${size(host.freeBytes)} free on the disk)`]),
     host && [h("p", { class: "hint" }, "The main copy is compressed and encrypted, and what repeats is stored only once. The files in your synced folder stay as they are, so that any program can open them: to protect those too, turn on device encryption in Windows."),
       host.storedBytes !== null && h("div", { class: "actions" }, button("See the recovery key", showKey))],
+    vault && [h("p", { class: "hint" }, "Your files are encrypted end to end: they leave this device already encrypted, with their names, and the server can't read them. It does see how much they take up, how many there are and when they change. The files in your synced folder stay as they are, so that any program can open them."),
+      !vault.needsKey && h("div", { class: "actions" }, button("See the recovery key", showKey))],
     host && [h("h2", {}, "Connection"),
       h("label", { class: "check" }, h("input", { type: "checkbox", checked: host.lan, onchange: (ev) => save(() => ({ lan: ev.target.checked }), ev.target.checked ? "Other devices can connect now." : "This device stopped accepting connections.")() }), "Allow other devices to connect"),
       h("details", { open: host.publicHost !== "" }, h("summary", {}, "Connect from outside home"),

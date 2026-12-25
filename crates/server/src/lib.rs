@@ -2,6 +2,7 @@
 
 mod body;
 mod fail;
+mod pieces;
 mod query;
 #[cfg(test)]
 mod tests;
@@ -21,19 +22,23 @@ use anyhow::{Context, anyhow};
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
-use hyper::header::{ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, HeaderValue, X_CONTENT_TYPE_OPTIONS};
+use hyper::header::{ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderValue, X_CONTENT_TYPE_OPTIONS};
 use hyper::http::request::Parts;
 use hyper::{Method, Request, Response, StatusCode};
-use rustbox_api::{Device, Entry, FileList, PairRequest, PairResponse, code, header, route, valid_client_name, valid_sha256};
+use rustbox_api::{
+    Cuts, Device, Entry, FileList, InviteRequest, PairRequest, PairResponse, StoreInfo, code, header, parts, route, valid_client_name, valid_sha256,
+};
 use rustbox_meta::{Store, Write};
 use rustbox_storage::{Content, Disk};
 use serde::Serialize;
+use serde_json::json;
 use time::OffsetDateTime;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::spawn_blocking;
 
 use crate::body::{Guarded, Linger, Received};
 use crate::fail::{Fail, invalid, not_found};
+use crate::pieces::Pieces;
 use crate::query::Query;
 
 const CHANGES_PAGE: usize = 1000;
@@ -44,6 +49,10 @@ const GARBAGE_PAGE: usize = 500;
 /// Longer than the maximum wait between a device's requests.
 const CONNECTED_FOR: Duration = Duration::from_secs(40);
 const MAX_PAIR_BODY: usize = 4096;
+/// Enough to ask about 128 Ki chunks.
+const MAX_NAMES_BODY: usize = 4 << 20;
+/// How long a link code lasts.
+pub const INVITE_TTL: Duration = Duration::from_secs(60 * 60);
 /// Pieces of an upload that wait for the disk; when it's full, the network waits.
 const UPLOAD_QUEUE: usize = 4;
 
@@ -58,6 +67,8 @@ pub struct Server {
     /// Contents being written or about to be recorded, and by how many requests. The
     /// cleanup holds it while it removes files: it's only locked from blocking code.
     busy: Mutex<HashMap<String, usize>>,
+    /// Prevents two cleanups at once.
+    collecting: Mutex<()>,
 }
 
 struct Presence {
@@ -92,7 +103,7 @@ fn ok(v: &impl Serialize) -> Reply {
 
 impl Server {
     pub fn new(meta: Arc<Store>, disk: Disk) -> Arc<Server> {
-        Arc::new(Server { meta, disk, presence: Mutex::default(), busy: Mutex::default() })
+        Arc::new(Server { meta, disk, presence: Mutex::default(), busy: Mutex::default(), collecting: Mutex::default() })
     }
 
     /// Answers a request. Every failure becomes a response. If the request carries a
@@ -126,11 +137,14 @@ impl Server {
         let (s, query) = (self.clone(), Query::parse(head.uri.query().unwrap_or_default()));
         match (method, path) {
             ("GET" | "HEAD", route::CONTENT) => {
-                let (entry, file) = blocking(move || s.find(&query)).await?;
-                download(&entry, file)
+                let (entry, file, parts) = blocking(move || s.find(&query)).await?;
+                download(&entry, file, parts)
             }
             ("PUT", route::CONTENT) => self.upload(head, &query, device, received).await,
-            ("DELETE", route::CONTENT) => blocking(move || s.remove(&query, &device)).await,
+            ("DELETE", route::CONTENT) => {
+                let sealed = self.sealed(head)?;
+                blocking(move || s.remove(&query, &device, &sealed)).await
+            }
             ("POST", route::RESTORE) => blocking(move || s.restore(&query, &device)).await,
             ("GET" | "HEAD", route::VERSIONS) => blocking(move || s.versions(&query)).await,
             ("GET" | "HEAD", route::FILES) => blocking(move || s.files(&query)).await,
@@ -138,6 +152,30 @@ impl Server {
             ("GET" | "HEAD", route::CHANGES) => blocking(move || ok(&s.meta.changes(query.number("since")?, CHANGES_PAGE)?)).await,
             ("GET" | "HEAD", route::STATUS) => blocking(move || s.status()).await,
             ("GET" | "HEAD", route::HISTORY) => blocking(move || s.history(&query)).await,
+            ("GET" | "HEAD", route::STORE) => self.store(),
+            ("POST", route::CHUNKS) => {
+                let names = parts::decode_names(&gather(received, MAX_NAMES_BODY).await?).ok_or_else(|| invalid("a name is incomplete"))?;
+                blocking(move || s.chunks(&query, &names)).await
+            }
+            ("POST", route::INVITES) => {
+                self.shared()?;
+                let data = gather(received, MAX_PAIR_BODY).await?;
+                let ask = serde_json::from_slice::<InviteRequest>(&data).ok().filter(|r| r.secret.len() >= 16);
+                let ask = ask.ok_or_else(|| invalid("invalid invitation"))?;
+                blocking(move || ok(&s.meta.add_invite(&ask.secret, INVITE_TTL).map(|()| json!({}))?)).await
+            }
+            ("DELETE", route::DEVICES) => {
+                self.shared()?;
+                let id = query.number("id")?;
+                if id == device.id {
+                    return Err(invalid("this device can't be unlinked from itself"));
+                }
+                blocking(move || ok(&s.meta.remove_device(id).map(|()| json!({}))?)).await
+            }
+            ("DELETE", route::TRASH) => {
+                self.shared()?;
+                blocking(move || s.empty_trash(&query)).await
+            }
             _ => Ok(no_route(path)),
         }
     }
@@ -146,12 +184,57 @@ impl Server {
         let unauthorized = || Fail::Known(StatusCode::UNAUTHORIZED, code::UNAUTHORIZED, "this device isn't linked".into());
         let token = head.headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
         let token = token.ok_or_else(unauthorized)?.to_owned();
+        let vault = text_header(head, header::VAULT);
         let s = self.clone();
         blocking(move || match s.meta.authenticate(&token) {
             Err(rustbox_meta::Error::NotFound) => Err(unauthorized()),
-            r => Ok(r?),
+            r => {
+                s.meta.check_vault(&vault)?;
+                Ok(r?)
+            }
         })
         .await
+    }
+
+    /// Lets through what any device may do only where the server is nobody's computer.
+    fn shared(&self) -> Result<(), Fail> {
+        if self.meta.sealed() {
+            return Ok(());
+        }
+        Err(Fail::Known(StatusCode::FORBIDDEN, code::INVALID_REQUEST, "that is done from the device that stores the files".into()))
+    }
+
+    /// What a device sealed about what it writes. Without end-to-end encryption there is
+    /// nothing, and with it there always has to be something.
+    fn sealed(&self, head: &Parts) -> Result<String, Fail> {
+        if !self.meta.sealed() {
+            return Ok(String::new());
+        }
+        Some(text_header(head, header::SEALED)).filter(|s| !s.is_empty()).ok_or_else(|| invalid("these files are encrypted end to end"))
+    }
+
+    fn store(&self) -> Reply {
+        let sealed = self.meta.sealed();
+        let cutter = self.disk.cutter();
+        let cuts = (!sealed).then(|| Cuts { seed: cutter.seed(), key: hex(cutter.key()) });
+        ok(&StoreInfo { sealed, cuts })
+    }
+
+    /// Hands over some chunks, or tells which ones aren't here.
+    fn chunks(&self, query: &Query, names: &[parts::Name]) -> Reply {
+        if query.get("missing") == "1" {
+            return ok(&self.disk.missing(names)?);
+        }
+        if names.len() > parts::MAX_ASK {
+            return Err(invalid("too many chunks at once"));
+        }
+        octets(Response::builder().body(body::stream(self.disk.chunks(names)?)))
+    }
+
+    fn empty_trash(&self, query: &Query) -> Reply {
+        let path = if query.get("all") == "1" { String::new() } else { query.path()? };
+        self.meta.empty_trash(&path)?;
+        ok(&json!({ "freedBytes": self.collect()? }))
     }
 
     /// Marks the device as present until the request ends.
@@ -181,23 +264,18 @@ impl Server {
 
     async fn pair(self: &Arc<Self>, head: &Parts, received: &mut Received) -> Reply {
         let bad = || invalid("invalid device name");
-        let mut data = Vec::new();
-        while data.len() < MAX_PAIR_BODY {
-            let Some(piece) = received.read().await else { break };
-            data.extend_from_slice(&piece.map_err(|_| bad())?);
-        }
-        data.truncate(MAX_PAIR_BODY);
+        let data = gather(received, MAX_PAIR_BODY).await.map_err(|_| bad())?;
         let req = pair_request(&data).filter(|r| valid_client_name(&r.name)).ok_or_else(bad)?;
         let from = head.extensions.get::<SocketAddr>().map(ToString::to_string).unwrap_or_default();
         let s = self.clone();
         blocking(move || {
-            let redeemed = s.meta.redeem(&req.secret, &req.name);
-            if matches!(redeemed, Err(rustbox_meta::Error::BadInvite)) {
-                tracing::warn!(name = req.name, from, "link attempt rejected");
+            let redeemed = s.meta.redeem(&req.secret, &req.name, &req.vault);
+            if let Err(err @ (rustbox_meta::Error::BadInvite | rustbox_meta::Error::NeedsKey | rustbox_meta::Error::Outdated)) = &redeemed {
+                tracing::warn!(name = req.name, from, %err, "link attempt rejected");
             }
             let (device, token) = redeemed?;
             tracing::info!(device = device.name, "device linked");
-            ok(&PairResponse { name: device.name, token })
+            ok(&PairResponse { name: device.name, token, sealed: s.meta.sealed() })
         })
         .await
     }
@@ -234,15 +312,26 @@ impl Server {
         ok(&self.meta.history(today - days + 1, shift)?)
     }
 
-    /// The current version, or an earlier one with `?version=`, and its content.
-    fn find(&self, query: &Query) -> Result<(Entry, Content), Fail> {
+    /// The current version, or an earlier one with `?version=`, and its content: whole or,
+    /// if `?parts=` asks for it and it's possible, in chunks.
+    fn find(&self, query: &Query) -> Result<(Entry, Content, Option<&'static str>), Fail> {
         let (path, version) = (query.path()?, query.number("version")?);
         let entry = if version > 0 { self.meta.get_version(&path, version)? } else { self.meta.get(&path)? };
         if entry.is_dir || (version == 0 && entry.deleted) {
             return Err(not_found());
         }
         match self.disk.open(&entry.sha256) {
-            Ok(file) => Ok((entry, file)),
+            Ok(file) => {
+                let chunks = match &*query.get("parts") {
+                    "list" => "list",
+                    "all" => "all",
+                    _ => return Ok((entry, file, None)),
+                };
+                match file.names()? {
+                    Some(names) => Ok((entry, file.framed(parts::encode_names(&names), chunks == "all"), Some(chunks))),
+                    None => Ok((entry, file, None)),
+                }
+            }
             Err(err) => {
                 // Metadata without content is a store problem, not a 404.
                 tracing::error!(path = entry.path, sha256 = entry.sha256, %err, "content is missing");
@@ -255,19 +344,23 @@ impl Server {
     /// content the server already has, without sending it again.
     async fn upload(self: &Arc<Self>, head: &Parts, query: &Query, device: Device, received: &mut Received) -> Reply {
         let mut put = Write { path: query.path()?, base: query.number("baseVersion")?, client: device.name, ..Write::default() };
+        put.sealed = self.sealed(head)?;
+        let in_parts = query.get("parts") == "1";
         let s = self.clone();
         if query.get("dir") == "1" {
             put.is_dir = true;
             return blocking(move || ok(&s.meta.put(&put)?)).await;
         }
-        let text = |name| head.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default();
-        put.sha256 = text(header::SHA256).to_owned();
+        put.sha256 = text_header(head, header::SHA256);
         if !valid_sha256(&put.sha256) {
             return Err(invalid("the SHA-256 hash of the content is missing"));
         }
-        put.mtime = text(header::MTIME).parse().unwrap_or(0); // optional
+        put.mtime = text_header(head, header::MTIME).parse().unwrap_or(0); // optional
         if query.get("link") == "1" {
             return blocking(move || s.link(put)).await;
+        }
+        if !in_parts && self.meta.sealed() {
+            return Err(invalid("these files are encrypted end to end"));
         }
 
         // One task writes from beginning to end, so what it holds doesn't depend on this
@@ -275,7 +368,7 @@ impl Server {
         // undoes everything.
         let (queue, pieces) = mpsc::channel(UPLOAD_QUEUE);
         let (ready, accepted) = oneshot::channel();
-        let work = spawn_blocking(move || s.receive(put, ready, pieces));
+        let work = spawn_blocking(move || if in_parts { s.receive_parts(put, ready, pieces) } else { s.receive(put, ready, pieces) });
         // Nothing is read until it's accepted, to avoid receiving something large for nothing.
         if accepted.await.is_ok() {
             loop {
@@ -302,7 +395,32 @@ impl Server {
             upload.write(&data)?;
         }
         put.size = upload.finish()?.try_into().context("size of the content")?;
-        let recorded = self.meta.put(&put);
+        self.record(&put)
+    }
+
+    /// The same for a content that comes in chunks, only those that aren't here. If it's
+    /// cut, what arrived is kept for the next attempt.
+    fn receive_parts(&self, mut put: Write, ready: oneshot::Sender<()>, pieces: mpsc::Receiver<Option<Bytes>>) -> Reply {
+        let _hold = self.hold(&put.sha256);
+        self.meta.check_put(&put)?;
+        let _ = ready.send(());
+        let mut pieces = Pieces::new(pieces);
+        let list = pieces.list()?;
+        let mut assembly = self.disk.assemble(&put.sha256, &list, self.meta.sealed())?;
+        while assembly.left() > 0 {
+            if let Err(fail) = pieces.chunk().and_then(|chunk| Ok(assembly.add(&chunk)?)) {
+                if let Err(err) = assembly.salvage() {
+                    tracing::warn!(%err, "couldn't keep what arrived of a content");
+                }
+                return Err(fail);
+            }
+        }
+        put.size = assembly.finish()?.try_into().context("size of the content")?;
+        self.record(&put)
+    }
+
+    fn record(&self, put: &Write) -> Reply {
+        let recorded = self.meta.put(put);
         if recorded.is_err() {
             // Another upload got there first, for example. The content is already stored,
             // and without this nothing would ever remove it.
@@ -322,13 +440,16 @@ impl Server {
         ok(&self.meta.put(&put)?)
     }
 
-    fn remove(&self, query: &Query, device: &Device) -> Reply {
-        ok(&self.meta.delete(&query.path()?, query.number("baseVersion")?, &device.name)?)
+    fn remove(&self, query: &Query, device: &Device, sealed: &str) -> Reply {
+        ok(&self.meta.delete_sealed(&query.path()?, query.number("baseVersion")?, &device.name, sealed)?)
     }
 
     /// Creates a new version with the content of an earlier one.
     fn restore(&self, query: &Query, device: &Device) -> Reply {
         let path = query.path()?;
+        if self.meta.sealed() {
+            return Err(invalid("these files are encrypted end to end")); // the device writes the version itself
+        }
         let old = self.meta.get_version(&path, query.number("version")?)?;
         if old.is_dir {
             return Err(not_found());
@@ -340,7 +461,16 @@ impl Server {
         let base = self.meta.get(&path)?.version;
         // New mtime: restoring is a change made today, and programs notice it that way.
         let mtime = OffsetDateTime::now_utc().unix_timestamp_nanos().div_euclid(1_000_000).try_into().unwrap_or(0);
-        ok(&self.meta.put(&Write { path: old.path, base, is_dir: false, sha256: old.sha256, size: old.size, mtime, client: device.name.clone() })?)
+        ok(&self.meta.put(&Write {
+            path: old.path,
+            base,
+            is_dir: false,
+            sha256: old.sha256,
+            size: old.size,
+            mtime,
+            client: device.name.clone(),
+            sealed: String::new(),
+        })?)
     }
 
     /// Protects a content from the cleanup until it is recorded.
@@ -357,6 +487,7 @@ impl Server {
     /// Removes the contents no version uses, after emptying the trash or expiring the
     /// history. Returns how much space it freed. It blocks.
     pub fn collect(&self) -> anyhow::Result<u64> {
+        let _turn = lock(&self.collecting);
         let mut after = String::new();
         loop {
             let list = self.meta.garbage(&after, GARBAGE_PAGE)?;
@@ -416,23 +547,53 @@ impl Drop for Hold<'_> {
     }
 }
 
-fn download(entry: &Entry, file: Content) -> Reply {
+/// `parts` tells in which way the content is in chunks, if it is.
+fn download(entry: &Entry, file: Content, parts: Option<&'static str>) -> Reply {
+    let mut res = Response::builder().header(header::SHA256, &entry.sha256).header(header::VERSION, entry.version).header(header::MTIME, entry.mtime);
+    if !entry.sealed.is_empty() {
+        res = res.header(header::SEALED, &entry.sealed);
+    }
+    if let Some(parts) = parts {
+        return octets(res.header(header::PARTS, parts).body(body::stream(file)));
+    }
     let size = u64::try_from(entry.size).unwrap_or(0);
-    let res = Response::builder()
-        .header("content-type", "application/octet-stream")
-        .header(CONTENT_LENGTH, size)
-        .header(header::SHA256, &entry.sha256)
-        .header(header::VERSION, entry.version)
-        .header(header::MTIME, entry.mtime)
-        .body(body::file(file, size));
-    Ok(res.context("write the headers")?)
+    octets(res.header(CONTENT_LENGTH, size).body(body::file(file, size)))
+}
+
+fn octets(res: hyper::http::Result<Response<Body>>) -> Reply {
+    let mut res = res.context("write the headers")?;
+    res.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+    Ok(res)
+}
+
+/// A header as text, or "" if it's missing.
+fn text_header(head: &Parts, name: &str) -> String {
+    head.headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned()
+}
+
+fn hex(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Reads a small body whole. What doesn't fit is left out.
+async fn gather(received: &mut Received, limit: usize) -> Result<Vec<u8>, Fail> {
+    let mut data = Vec::new();
+    while data.len() < limit {
+        let Some(piece) = received.read().await else { break };
+        data.extend_from_slice(&piece.map_err(|_| invalid("request interrupted"))?);
+    }
+    data.truncate(limit);
+    Ok(data)
 }
 
 fn no_route(path: &str) -> Response<Body> {
     let allow = match path {
         route::CONTENT => "DELETE, GET, HEAD, PUT",
         route::RESTORE => "POST",
-        route::VERSIONS | route::FILES | route::TRASH | route::CHANGES | route::STATUS | route::HISTORY => "GET, HEAD",
+        route::VERSIONS | route::FILES | route::CHANGES | route::STATUS | route::HISTORY | route::STORE => "GET, HEAD",
+        route::TRASH => "DELETE, GET, HEAD",
+        route::CHUNKS | route::INVITES => "POST",
+        route::DEVICES => "DELETE",
         _ => return body::text(StatusCode::NOT_FOUND, "404 page not found\n"),
     };
     let mut res = body::text(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed\n");
@@ -450,5 +611,5 @@ fn pair_request(data: &[u8]) -> Option<PairRequest> {
         None | Some((_, serde_json::Value::Null)) => Some(String::new()),
         Some((_, v)) => v.as_str().map(str::to_owned),
     };
-    Some(PairRequest { secret: field("secret")?, name: field("name")? })
+    Some(PairRequest { secret: field("secret")?, name: field("name")?, vault: field("vault")? })
 }

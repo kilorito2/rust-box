@@ -7,16 +7,14 @@ publish = false
 
 [dependencies]
 anyhow = "1.0.105"
-aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"] }
 data-encoding = "2.11.1"
-fastcdc = { version = "5", default-features = false }
 rand = "0.10.5"
 rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint"] }
 rustbox-api = { path = "../api" }
+rustbox-vault = { path = "../vault" }
 sha2 = "0.11.3"
 thiserror = "2.0.24"
 tracing = "0.1.45"
-zstd = { version = "0.14", default-features = false }
 
 [dev-dependencies]
 rustbox-testutil = { path = "../testutil" }

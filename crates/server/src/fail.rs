@@ -31,6 +31,8 @@ impl From<meta::Error> for Fail {
             meta::Error::VersionConflict => (StatusCode::CONFLICT, code::VERSION_CONFLICT),
             meta::Error::PathCollision => (StatusCode::CONFLICT, code::PATH_COLLISION),
             meta::Error::BadInvite => (StatusCode::FORBIDDEN, code::BAD_INVITE),
+            meta::Error::FolderMissing => (StatusCode::CONFLICT, code::FOLDER_MISSING),
+            meta::Error::NeedsKey | meta::Error::Outdated => (StatusCode::FORBIDDEN, code::NEEDS_KEY),
             meta::Error::NewerDatabase | meta::Error::Other(_) => return Self::Internal(err.into()),
         };
         Self::Known(status, code, err.to_string())
@@ -41,6 +43,7 @@ impl From<storage::Error> for Fail {
     fn from(err: storage::Error) -> Self {
         let (status, code) = match err {
             storage::Error::HashMismatch => (StatusCode::UNPROCESSABLE_ENTITY, code::HASH_MISMATCH),
+            storage::Error::Missing => (StatusCode::NOT_FOUND, code::CONTENT_MISSING),
             storage::Error::NoSpace => {
                 tracing::error!("disk full");
                 (StatusCode::INSUFFICIENT_STORAGE, code::NO_SPACE)

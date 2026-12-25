@@ -32,6 +32,15 @@ pub enum Error {
     /// The invitation doesn't exist, was used or has expired.
     #[error("that code was already used or has expired: create a new one")]
     BadInvite,
+    /// The files are encrypted end to end, so names can't be made up here.
+    #[error("the folder that contains it was deleted")]
+    FolderMissing,
+    /// The files are encrypted end to end with another key.
+    #[error("these files are encrypted with a key that this device doesn't have")]
+    NeedsKey,
+    /// A device that doesn't know about end-to-end encryption.
+    #[error("these files are encrypted end to end: update Rust Box on this device")]
+    Outdated,
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }
@@ -49,7 +58,7 @@ impl From<rusqlite::Error> for Error {
 ///
 /// `versions` is the full history; `files` points to the current version of each path.
 /// `garbage` lists contents that may no longer be used by anyone.
-const MIGRATIONS: [&str; 2] = [
+const MIGRATIONS: [&str; 3] = [
     "
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS versions (
@@ -78,6 +87,7 @@ CREATE TABLE devices (
 	created_at INTEGER NOT NULL, last_seen INTEGER NOT NULL
 );
 CREATE TABLE invites (secret_hash BLOB PRIMARY KEY, expires_at INTEGER NOT NULL) WITHOUT ROWID;",
+    "ALTER TABLE versions ADD COLUMN sealed TEXT NOT NULL DEFAULT '';",
 ];
 
 /// The file catalog. It can be used from several threads.
@@ -85,22 +95,39 @@ pub struct Store {
     /// SQLite has a single writer: with one connection there is no SQLITE_BUSY.
     db: Mutex<Connection>,
     id: String,
+    sealed: bool,
     now: Box<dyn Fn() -> OffsetDateTime + Send + Sync>,
 }
 
 impl Store {
     /// Opens or creates the database, and upgrades it if it comes from an older version.
     pub fn open(path: &Path) -> Result<Store> {
+        Store::open_as(path, false)
+    }
+
+    /// The same, choosing whether the files of a new database are encrypted end to end.
+    /// Whoever holds the data then can't read it, not even the names. One that already
+    /// exists stays as it was created.
+    pub fn open_as(path: &Path, sealed: bool) -> Result<Store> {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let mut db = Connection::open_with_flags(path, flags)?;
         db.busy_timeout(Duration::from_secs(5))?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
         db.pragma_update(None, "foreign_keys", true)?;
+        if sealed {
+            in_tx(&mut db, mark_sealed)?;
+        }
         while !migrate(&mut db)? {}
         db.execute("INSERT OR IGNORE INTO settings VALUES ('server_id', ?)", [random_text()])?;
         let id = db.query_row("SELECT value FROM settings WHERE name='server_id'", [], |r| r.get(0))?;
-        Ok(Store { db: Mutex::new(db), id, now: Box::new(OffsetDateTime::now_utc) })
+        let sealed = db.query_row("SELECT EXISTS (SELECT 1 FROM settings WHERE name='sealed')", [], |r| r.get(0))?;
+        Ok(Store { db: Mutex::new(db), id, sealed, now: Box::new(OffsetDateTime::now_utc) })
+    }
+
+    /// Whether the files are encrypted end to end.
+    pub fn sealed(&self) -> bool {
+        self.sealed
     }
 
     /// Identifies this database; if it changes, clients discard their history.
@@ -129,6 +156,15 @@ fn in_tx<T>(db: &mut Connection, f: impl FnOnce(&Connection) -> Result<T>) -> Re
     let out = f(&tx)?;
     tx.commit()?;
     Ok(out)
+}
+
+/// Before anything else is written: if it were cut after creating the tables, the next time
+/// it would pass for an ordinary database.
+fn mark_sealed(tx: &Connection) -> Result<()> {
+    if !tx.query_row("SELECT EXISTS (SELECT 1 FROM sqlite_master)", [], |r| r.get(0))? {
+        tx.execute_batch("CREATE TABLE settings (name TEXT PRIMARY KEY, value TEXT NOT NULL); INSERT INTO settings VALUES ('sealed', '1');")?;
+    }
+    Ok(())
 }
 
 /// Applies one step and tells whether there was none left. The change and the version

@@ -8,7 +8,9 @@ use std::net::SocketAddr;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -23,7 +25,9 @@ use rustbox_meta::Store;
 use rustbox_server::{Body, Server};
 use rustbox_storage::{Disk, Key};
 use rustbox_testutil::TestDir;
-use tokio::net::TcpListener;
+use rustbox_vault::Vault;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::time::sleep;
 
 use crate::files::TRASH_DIR;
@@ -45,17 +49,28 @@ struct Behavior {
 
 pub struct Cloud {
     pub addr: SocketAddr,
+    /// The key of the files, if they are encrypted end to end.
+    pub vault: Option<Key>,
     behavior: Arc<Mutex<Behavior>>,
+    /// Bytes that went over the network, both ways.
+    traffic: Arc<AtomicU64>,
     accepting: tokio::task::JoinHandle<()>,
     pub dir: TestDir,
 }
 
 impl Cloud {
+    /// Every test also has to work with end-to-end encryption: this variable chooses it.
     pub async fn new() -> Arc<Cloud> {
+        Cloud::new_as(std::env::var_os("RUSTBOX_TEST_SEALED").is_some()).await
+    }
+
+    pub async fn new_as(sealed: bool) -> Arc<Cloud> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let behavior = Arc::new(Mutex::new(Behavior::default()));
         let shared = behavior.clone();
+        let traffic = Arc::new(AtomicU64::new(0));
+        let total = traffic.clone();
         let accepting = tokio::spawn(async move {
             loop {
                 let (tcp, _) = listener.accept().await.unwrap();
@@ -71,16 +86,21 @@ impl Cloud {
                         intercept(server, req).await.ok_or_else(|| io::Error::other("cut"))
                     }
                 });
-                tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(tcp), service));
+                tokio::spawn(http1::Builder::new().serve_connection(TokioIo::new(Counted(tcp, total.clone())), service));
             }
         });
-        let cloud = Cloud { addr, behavior, accepting, dir: rustbox_testutil::dir() };
+        let cloud = Cloud { addr, vault: sealed.then(|| Key::from_bytes([9; 32])), behavior, traffic, accepting, dir: rustbox_testutil::dir() };
         cloud.start("rustbox.db");
         Arc::new(cloud)
     }
 
+    /// How much went over the network since the last time.
+    pub fn traffic(&self) -> u64 {
+        self.traffic.swap(0, Ordering::SeqCst)
+    }
+
     pub fn start(&self, db: &str) {
-        let store = Arc::new(Store::open(&self.dir.join(db)).unwrap());
+        let store = Arc::new(Store::open_as(&self.dir.join(db), self.vault.is_some()).unwrap());
         let disk = Disk::new(&self.dir.join("blobs"), &Key::from_bytes([7; 32])).unwrap();
         let server = Server::new(store.clone(), disk.clone());
         let mut b = self.behavior.lock().unwrap();
@@ -99,6 +119,12 @@ impl Cloud {
         }
     }
 
+    /// Lets the connections find out that nobody is reading, so they let go of the files.
+    pub async fn settle(&self) {
+        self.stop().await;
+        sleep(Duration::from_millis(200)).await;
+    }
+
     pub fn intercept<F: Future<Output = Option<Response<Body>>> + Send + 'static>(
         &self,
         answer: impl Fn(Arc<Server>, Request<Incoming>) -> F + Send + Sync + 'static,
@@ -115,6 +141,15 @@ impl Cloud {
         read(&store)
     }
 
+    /// Links a device and returns its token.
+    fn link(&self, name: &str) -> String {
+        let check = self.vault.clone().map_or_else(String::new, |key| Vault::new(key).check());
+        self.store(|m| {
+            m.add_invite("secret", Duration::from_secs(60)).unwrap();
+            m.redeem("secret", name, &check).unwrap().1
+        })
+    }
+
     pub async fn pc(self: &Arc<Cloud>, name: &str) -> Pc {
         let dir = rustbox_testutil::dir();
         let mut pc = Pc { syncer: None, token: String::new(), name: name.to_owned(), cloud: self.clone(), dir };
@@ -124,7 +159,10 @@ impl Cloud {
 
     /// Whether the server has that content.
     pub fn has(&self, data: &[u8]) -> bool {
-        let sha = crate::files::sha256(data);
+        let mut sha = crate::files::sha256(data);
+        if let Some(key) = &self.vault {
+            sha = Vault::new(key.clone()).content(&sha);
+        }
         let disk = self.behavior.lock().unwrap().disk.clone().expect("the server is down");
         disk.has(&sha).unwrap().is_some()
     }
@@ -138,6 +176,35 @@ impl Cloud {
         let before = self.latest_seq();
         sync_all(pcs).await;
         assert_eq!(before, self.latest_seq(), "changes keep coming at rest");
+    }
+}
+
+struct Counted(TcpStream, Arc<AtomicU64>);
+
+impl AsyncRead for Counted {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let done = Pin::new(&mut self.0).poll_read(cx, buf);
+        self.1.fetch_add((buf.filled().len() - before) as u64, Ordering::SeqCst);
+        done
+    }
+}
+
+impl AsyncWrite for Counted {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        let done = Pin::new(&mut self.0).poll_write(cx, data);
+        if let Poll::Ready(Ok(n)) = &done {
+            self.1.fetch_add(*n as u64, Ordering::SeqCst);
+        }
+        done
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
     }
 }
 
@@ -178,12 +245,16 @@ impl DerefMut for Pc {
 impl Pc {
     /// Links the device again every time: some tests change the database.
     pub fn config(&mut self) -> Config {
-        self.token = self.cloud.store(|m| m.add_device(&self.name).unwrap().1);
+        self.token = self.cloud.link(&self.name);
         self.same_config()
     }
 
     fn same_config(&self) -> Config {
-        Config { quiet: Duration::ZERO, ..Config::new(self.dir.to_path_buf(), Client::plain(self.cloud.addr), self.token.clone(), self.name.clone()) }
+        Config {
+            quiet: Duration::ZERO,
+            vault: self.cloud.vault.clone(),
+            ..Config::new(self.dir.to_path_buf(), Client::plain(self.cloud.addr), self.token.clone(), self.name.clone())
+        }
     }
 
     /// Links the device again to a server that lost its list.

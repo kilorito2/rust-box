@@ -35,6 +35,27 @@ fn unique_name(tx: &Connection, name: &str) -> Result<String> {
     Ok(unique)
 }
 
+fn known_vault(db: &Connection) -> Result<Option<String>> {
+    Ok(db.prepare_cached("SELECT value FROM settings WHERE name='vault'")?.query_row([], |r| r.get(0)).optional()?)
+}
+
+/// Only lets in who has the key of the files. While nobody has ever used it, it can still
+/// change: the reply to the first device may have been lost, and its key with it.
+fn accept_vault(tx: &Connection, vault: &str) -> Result<()> {
+    if vault.is_empty() {
+        return Err(Error::Outdated);
+    }
+    if known_vault(tx)?.is_some_and(|known| known != vault) {
+        let sql = "SELECT EXISTS (SELECT 1 FROM versions) OR EXISTS (SELECT 1 FROM devices WHERE last_seen<>created_at)";
+        if tx.query_row(sql, [], |r| r.get(0))? {
+            return Err(Error::NeedsKey);
+        }
+        tx.execute("DELETE FROM devices", [])?; // they have a key that is no longer good
+    }
+    tx.execute("INSERT OR REPLACE INTO settings VALUES ('vault', ?)", [vault])?;
+    Ok(())
+}
+
 impl Store {
     /// Stores a single-use invitation and discards expired ones.
     pub fn add_invite(&self, secret: &str, ttl: Duration) -> Result<()> {
@@ -47,11 +68,16 @@ impl Store {
         })
     }
 
-    /// Trades an invitation for a new device's key.
-    pub fn redeem(&self, secret: &str, name: &str) -> Result<(Device, String)> {
+    /// Trades an invitation for a new device's key. If the files are encrypted end to end,
+    /// `vault` proves that the device can read them; the first one decides which key they
+    /// have. The invitation is only spent if everything is right.
+    pub fn redeem(&self, secret: &str, name: &str, vault: &str) -> Result<(Device, String)> {
         self.tx(|tx| {
             if tx.execute("DELETE FROM invites WHERE secret_hash=? AND expires_at >= ?", params![hash_secret(secret), self.now()])? == 0 {
                 return Err(Error::BadInvite);
+            }
+            if self.sealed {
+                accept_vault(tx, vault)?;
             }
             self.insert_device(tx, name)
         })
@@ -60,6 +86,18 @@ impl Store {
     /// Registers a device without an invitation: only for the server itself.
     pub fn add_device(&self, name: &str) -> Result<(Device, String)> {
         self.tx(|tx| self.insert_device(tx, name))
+    }
+
+    /// Whether a device that sends `vault` has the key of the files. Without end-to-end
+    /// encryption there is none.
+    pub fn check_vault(&self, vault: &str) -> Result<()> {
+        if !self.sealed {
+            return Ok(());
+        }
+        if vault.is_empty() {
+            return Err(Error::Outdated);
+        }
+        if known_vault(&self.db())?.is_some_and(|known| known == vault) { Ok(()) } else { Err(Error::NeedsKey) }
     }
 
     fn insert_device(&self, tx: &Connection, name: &str) -> Result<(Device, String)> {
@@ -83,7 +121,9 @@ impl Store {
         let sql = "SELECT id, name, created_at, last_seen FROM devices WHERE token_hash=?";
         let d = db.prepare_cached(sql)?.query_row([hash_secret(token)], device).optional()?.ok_or(Error::NotFound)?;
         let now = self.now();
-        if now.saturating_sub(to_ms(d.last_seen)) > SEEN_EVERY_MS {
+        // The first time always counts: `accept_vault` needs to know.
+        if d.last_seen == d.created_at || now.saturating_sub(to_ms(d.last_seen)) > SEEN_EVERY_MS {
+            let now = now.max(to_ms(d.created_at) + 1);
             db.execute("UPDATE devices SET last_seen=? WHERE id=?", [now, d.id])?;
         }
         Ok(d)

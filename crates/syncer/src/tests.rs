@@ -1,4 +1,6 @@
 mod cloud;
+mod parts;
+mod view;
 
 use std::collections::HashSet;
 use std::fs;
@@ -240,7 +242,13 @@ async fn corrupt_download_never_reaches_the_folder() {
         count.fetch_add(content.into(), Ordering::SeqCst);
         async move {
             let res = server.handle(req).await;
-            Some(if content { res.map(|_| text(200, "BETTER").into_body()) } else { res })
+            if !content {
+                return Some(res);
+            }
+            let (head, body) = res.into_parts();
+            let mut data = body.collect().await.unwrap().to_bytes().to_vec();
+            *data.last_mut().unwrap() ^= 1;
+            Some(hyper::Response::from_parts(head, text(200, data).into_body()))
         }
     });
     b.sync().await;
@@ -274,7 +282,8 @@ async fn malicious_server_cannot_escape() {
         Some(text(200, serde_json::json!({"serverId": "evil", "latestSeq": 2, "changes": changes, "hasMore": false}).to_string()))
     });
     let mut d = c.pc("pc3").await;
-    d.sync().await;
+    let result = d.cycle().await;
+    assert_eq!(result.is_ok(), c.vault.is_none(), "with end-to-end encryption, nobody but the devices can write: {result:?}");
     d.expect("");
 }
 
@@ -442,7 +451,7 @@ async fn move_does_not_transfer() {
     let moved = Arc::new(AtomicUsize::new(0));
     let count = moved.clone();
     c.intercept(move |server, req| {
-        if req.uri().path() == route::CONTENT && (req.method() == Method::GET || req.body().size_hint().lower() > 0) {
+        if req.uri().path() == route::CONTENT && (req.method() == Method::GET || !req.body().is_end_stream()) {
             count.fetch_add(1, Ordering::SeqCst);
         }
         async { Some(server.handle(req).await) }
@@ -480,9 +489,10 @@ async fn invalid_options() {
 /// After every round, all content that was on the disk has to still be in the folder, in
 /// the trash or on the server; and at the end both have to match. With `interrupted`,
 /// most cycles are dropped halfway.
-async fn random_operations(seed: u64, interrupted: bool) {
+async fn random_operations(seed: u64, interrupted: bool, sealed: bool) {
     let mut rnd = StdRng::seed_from_u64(seed);
-    let (c, a, b) = pair().await;
+    let c = if sealed { Cloud::new_as(true).await } else { Cloud::new().await };
+    let (a, b) = (c.pc("pc1").await, c.pc("pc2").await);
     let mut pcs = [a, b];
     let names = ["a.txt", "A.TXT", "b", "b/c.txt", "d/e/f.txt", "d/g.txt", "D/e"];
     for step in 0..60 {
@@ -541,7 +551,7 @@ fn random_seeds(first: u64, interrupted: bool) {
             threads.spawn(move || {
                 for seed in (first..first + 12).skip(i).step_by(4) {
                     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-                    runtime.block_on(random_operations(seed, interrupted));
+                    runtime.block_on(random_operations(seed, interrupted, false));
                 }
             });
         }
@@ -664,7 +674,7 @@ fn stall_downloads(c: &Cloud) -> mpsc::UnboundedReceiver<()> {
         let (tx, content) = (tx.clone(), req.uri().path() == route::CONTENT && req.method() == Method::GET);
         async move {
             let res = server.handle(req).await;
-            Some(if content { res.map(|_| Stuck(Some(Bytes::from_static(b"half")), tx).boxed_unsync()) } else { res })
+            Some(if content { res.map(|_| Stuck(Some(Bytes::from_static(&[1, 0, 0, 0])), tx).boxed_unsync()) } else { res })
         }
     });
     stuck
@@ -713,7 +723,7 @@ async fn stalled_transfers_fail() {
 
     let _stuck = stall_uploads(&c);
     b.remote.stall = Duration::from_millis(300);
-    b.write("big.bin", vec![2; 20 << 20]);
+    b.write("big.bin", parts::noise(20 << 20));
     let r = b.cycle().await;
     assert!(matches!(&r, Err(Error::Other(e)) if e.to_string() == "the transfer stalled"), "{r:?}");
     c.behave();
@@ -781,8 +791,8 @@ async fn error_before_the_upload_ends() {
     a.write("big.bin", vec![1; 5 << 20]);
     a.write("small.txt", "1");
     c.intercept(|server, req| async {
-        let big = req.method() == Method::PUT && req.headers().get("content-length").is_some_and(|l| l.len() > 5);
-        if !big || req.uri().query().unwrap().contains("link=1") {
+        let big = req.method() == Method::PUT && req.headers().contains_key("expect");
+        if !big {
             return Some(server.handle(req).await);
         }
         let mut body = req.into_body();

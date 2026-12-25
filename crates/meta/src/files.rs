@@ -14,6 +14,8 @@ pub struct Write {
     pub size: i64,
     pub mtime: i64,
     pub client: String,
+    /// See [`Entry::sealed`].
+    pub sealed: String,
 }
 
 /// Limits how many changes are examined, so a huge history doesn't slow down the panel.
@@ -22,7 +24,7 @@ const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// A query that reads entries from `versions v`.
 fn select(from: &str) -> String {
-    format!("SELECT v.path, v.is_dir, v.size, v.sha256, v.version, v.seq, v.deleted, v.client, v.modified_at, v.mtime FROM {from}")
+    format!("SELECT v.path, v.is_dir, v.size, v.sha256, v.version, v.seq, v.deleted, v.client, v.modified_at, v.mtime, v.sealed FROM {from}")
 }
 
 fn entry(r: &Row) -> rusqlite::Result<Entry> {
@@ -37,6 +39,7 @@ fn entry(r: &Row) -> rusqlite::Result<Entry> {
         client: r.get(7)?,
         modified_at: from_ms(r.get(8)?),
         mtime: r.get(9)?,
+        sealed: r.get(10)?,
     })
 }
 
@@ -62,7 +65,7 @@ enum Check {
     Over(i64),
 }
 
-fn check_put(db: &Connection, w: &Write) -> Result<Check> {
+fn check_put(db: &Connection, w: &Write, sealed: bool) -> Result<Check> {
     let key = key(&w.path);
     let cur = current(db, &key)?;
     let version = cur.as_ref().map_or(0, |e| e.version);
@@ -71,6 +74,8 @@ fn check_put(db: &Connection, w: &Write) -> Result<Check> {
         && e.is_dir == w.is_dir
         && e.sha256 == w.sha256
         && e.path == w.path
+        // The real name isn't visible: a write on top of this version may be changing it.
+        && !(sealed && version == w.base)
     {
         return Ok(Check::Done(e));
     }
@@ -78,8 +83,11 @@ fn check_put(db: &Connection, w: &Write) -> Result<Check> {
         return Err(Error::VersionConflict);
     }
     for a in ancestors(&key) {
-        if current(db, a)?.is_some_and(|e| !e.deleted && !e.is_dir) {
-            return Err(Error::PathCollision);
+        match current(db, a)? {
+            Some(e) if !e.deleted && !e.is_dir => return Err(Error::PathCollision),
+            Some(e) if !e.deleted => {}
+            _ if sealed => return Err(Error::FolderMissing),
+            _ => {}
         }
     }
     if !w.is_dir {
@@ -128,15 +136,16 @@ impl Store {
     /// Predicts whether `put` would accept the write, to avoid receiving a large file for
     /// nothing. The decision that counts is `put`'s, inside the transaction.
     pub fn check_put(&self, w: &Write) -> Result<()> {
-        self.tx(|tx| check_put(tx, w).map(drop))
+        self.tx(|tx| check_put(tx, w, self.sealed).map(drop))
     }
 
     /// Records a new version if the current one is still `base`. Repeating the same upload
     /// returns the version already recorded. It creates missing folders, so everything
-    /// live has a live folder.
+    /// live has a live folder. With end-to-end encryption it can't: then it fails with
+    /// [`Error::FolderMissing`].
     pub fn put(&self, w: &Write) -> Result<Entry> {
         self.tx(|tx| {
-            let version = match check_put(tx, w)? {
+            let version = match check_put(tx, w, self.sealed)? {
                 Check::Done(e) => return Ok(e),
                 Check::Over(version) => version,
             };
@@ -156,6 +165,11 @@ impl Store {
     /// are kept. Deleting something already deleted does nothing; a folder can only be
     /// deleted when empty.
     pub fn delete(&self, path: &str, base: i64, client: &str) -> Result<Entry> {
+        self.delete_sealed(path, base, client, "")
+    }
+
+    /// The same, with what the devices will read about the deletion.
+    pub fn delete_sealed(&self, path: &str, base: i64, client: &str, sealed: &str) -> Result<Entry> {
         self.tx(|tx| {
             let e = current(tx, &key(path))?.ok_or(Error::NotFound)?;
             if e.deleted {
@@ -165,7 +179,8 @@ impl Store {
                 return Err(Error::VersionConflict);
             }
             no_children(tx, &key(path))?;
-            let w = Write { path: e.path, base, is_dir: e.is_dir, sha256: e.sha256, size: e.size, mtime: e.mtime, client: client.to_owned() };
+            let (client, sealed) = (client.to_owned(), sealed.to_owned());
+            let w = Write { path: e.path, base, is_dir: e.is_dir, sha256: e.sha256, size: e.size, mtime: e.mtime, client, sealed };
             self.insert(tx, &w, true)
         })
     }
@@ -173,8 +188,11 @@ impl Store {
     /// Records the version that follows `w.base` and makes it the current one.
     fn insert(&self, tx: &Connection, w: &Write, deleted: bool) -> Result<Entry> {
         let (now, key, version) = (self.now(), key(&w.path), w.base + 1);
-        tx.prepare_cached("INSERT INTO versions (key, path, is_dir, size, sha256, version, deleted, client, modified_at, mtime) VALUES (?,?,?,?,?,?,?,?,?,?)")?
-            .execute(params![key, w.path, w.is_dir, w.size, w.sha256, version, deleted, w.client, now, w.mtime])?;
+        tx.prepare_cached(
+            "INSERT INTO versions (key, path, is_dir, size, sha256, version, deleted, client, modified_at, mtime, sealed)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        )?
+        .execute(params![key, w.path, w.is_dir, w.size, w.sha256, version, deleted, w.client, now, w.mtime, w.sealed])?;
         let seq = tx.last_insert_rowid();
         tx.prepare_cached(
             "INSERT INTO files (key, seq, deleted) VALUES (?,?,?)
@@ -192,6 +210,7 @@ impl Store {
             client: w.client.clone(),
             modified_at: from_ms(now),
             mtime: w.mtime,
+            sealed: w.sealed.clone(),
         })
     }
 

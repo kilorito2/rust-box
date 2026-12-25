@@ -139,7 +139,7 @@ impl Core {
         Ok(Learned { changed, cursor: self.cursor, more: page.has_more })
     }
 
-    fn learn(&mut self, e: Entry) {
+    pub fn learn(&mut self, e: Entry) {
         if !e.is_dir {
             self.known.insert(e.sha256.clone());
         }
@@ -379,6 +379,18 @@ impl Core {
         let found = Found { path: dst, is_dir: true, ..Found::default() };
         self.synced(&t.key, found, Base { version: t.remote()?.version, hash: DIR_HASH.into() })?;
         Ok(aside)
+    }
+
+    /// The folders above `path` that the server doesn't have, from the outside in, and the
+    /// version to write each one over.
+    pub fn missing_parents(&self, path: &str) -> Vec<(Cached, i64)> {
+        let folders = path.match_indices('/').map(|(i, _)| &path[..i]);
+        let missing = folders.filter_map(|dir| {
+            let entry = self.entries.get(&key(dir));
+            let found = Found { path: dir.to_owned(), is_dir: true, ..Found::default() };
+            entry.is_none_or(|e| e.deleted).then(|| (Cached { found, hash: DIR_HASH.into() }, entry.map_or(0, |e| e.version)))
+        });
+        missing.collect()
     }
 
     /// Tells whether it's worth asking if the server already has the content.

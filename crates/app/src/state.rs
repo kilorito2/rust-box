@@ -9,7 +9,7 @@ use hyper::body::{Body, Incoming};
 use hyper::header::AUTHORIZATION;
 use hyper::{Method, Request, Response, StatusCode};
 use rustbox_api::route;
-use rustbox_syncer::{Phase, Status};
+use rustbox_syncer::{OFFLINE, Phase, Status};
 use serde::Serialize;
 use serde_json::Value;
 use tracing::debug;
@@ -21,7 +21,6 @@ use crate::lock;
 /// How long the answers of the server and the firewall are good for.
 pub const SUMMARY_TTL: Duration = Duration::from_secs(3);
 
-const OFFLINE: &str = "can't reach the device that stores the files: check that it's on and connected";
 const UNEXPECTED: &str = "unexpected response from the server";
 
 /// Everything the panel shows.
@@ -39,6 +38,8 @@ pub struct State {
     server: Option<Value>,
     /// `None` if another device stores the files.
     host: Option<HostState>,
+    /// `None` if the files aren't encrypted end to end.
+    vault: Option<VaultState>,
     /// Asks to choose the synced folder again.
     is_folder_missing: bool,
     keep_days: i64,
@@ -68,6 +69,15 @@ struct HostState {
     is_key_saved: bool,
 }
 
+/// What is specific to files that are encrypted end to end.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultState {
+    /// This device can't read their key anymore.
+    needs_key: bool,
+    is_key_saved: bool,
+}
+
 /// The wizard's initial values.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,6 +103,8 @@ impl Core {
     fn local_state(&self, run: Option<&Running>) -> State {
         let (cfg, desktop) = (self.config(), &self.desktop);
         let (sync, is_folder_missing) = progress(run);
+        let needs_key = run.is_some_and(|r| lock(&r.now).trouble.as_ref().is_some_and(|t| t.needs_key));
+        let vault = (!cfg.vault_key.is_empty()).then_some(VaultState { needs_key, is_key_saved: cfg.key_saved });
         let host = (cfg.role == Role::Host).then(|| HostState {
             free_bytes: desktop
                 .free_space
@@ -101,7 +113,7 @@ impl Core {
                 .map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX)),
             is_blocked: cfg.lan && self.is_blocked(),
             stored_bytes: run.and_then(Running::stored),
-            needs_key: run.is_some_and(|r| lock(&r.now).trouble.as_ref().is_some_and(|t| t.needs_key)),
+            needs_key,
             is_key_saved: cfg.key_saved,
             data_dir: cfg.data_dir,
             port: cfg.port,
@@ -118,6 +130,7 @@ impl Core {
             sync,
             server: None,
             host,
+            vault,
             is_folder_missing,
             keep_days: cfg.keep_days,
             autostart: desktop.autostart.as_ref().and_then(|on| on(()).ok()),
@@ -150,7 +163,13 @@ impl Core {
         {
             return status;
         }
-        let answer = tokio::time::timeout(Duration::from_secs(3), ask_with(run, &self.config().link.token, Method::GET, route::STATUS, &[])).await;
+        let ask = async {
+            match &run.view {
+                Some(view) => Ok(serde_json::to_value(view.status().await?)?),
+                None => ask_with(run, &self.config().link.token, Method::GET, route::STATUS, &[]).await,
+            }
+        };
+        let answer = tokio::time::timeout(Duration::from_secs(3), ask).await;
         let status = answer.ok().and_then(Result::ok).filter(Value::is_object);
         *lock(&run.summary) = Some((Instant::now(), status.clone()));
         status

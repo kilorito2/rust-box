@@ -10,6 +10,9 @@ use subtle::ConstantTimeEq;
 pub type Fingerprint = [u8; 32];
 
 const PREFIX: &str = "RUST1";
+/// Of those that also carry the key of the files.
+const PREFIX_VAULT: &str = "RUST2";
+const VAULT_SIZE: usize = 32;
 const FP_SIZE: usize = 20; // 160 bits of the SHA-256 of the public key
 const SECRET_SIZE: usize = 10;
 const CHECK_SIZE: usize = 3;
@@ -21,13 +24,14 @@ const MAX_HOSTS: usize = 8;
 pub struct BadInvite;
 
 /// What a new device needs to connect: where the server is, how to recognize it, and a
-/// single-use secret.
+/// single-use secret. If the files are encrypted end to end, also their key.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Invite {
     /// `host:port`
     pub hosts: Vec<String>,
     fingerprint: [u8; FP_SIZE],
     secret: [u8; SECRET_SIZE],
+    pub vault: Option<[u8; VAULT_SIZE]>,
 }
 
 impl Invite {
@@ -37,7 +41,13 @@ impl Invite {
             hosts: hosts.iter().take(MAX_HOSTS).cloned().collect(),
             fingerprint: fingerprint[..FP_SIZE].try_into().expect("the fingerprint is longer"),
             secret: rand::random(),
+            vault: None,
         }
+    }
+
+    /// Adds the key of the files.
+    pub fn with_vault(self, key: [u8; VAULT_SIZE]) -> Self {
+        Self { vault: Some(key), ..self }
     }
 
     /// Tells whether the server's public key is the one in the invitation.
@@ -61,10 +71,10 @@ impl fmt::Debug for Invite {
 /// The code that people copy from one device to the other.
 impl fmt::Display for Invite {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut raw = [&self.fingerprint[..], &self.secret[..], self.hosts.join(",").as_bytes()].concat();
-        let sum = Sha256::digest(&raw);
-        raw.extend_from_slice(&sum[..CHECK_SIZE]);
-        write!(f, "{PREFIX}{}", BASE32_NOPAD.encode(&raw))
+        let (prefix, vault) = self.vault.as_ref().map_or((PREFIX, &[][..]), |key| (PREFIX_VAULT, key));
+        let mut raw = [&self.fingerprint[..], &self.secret, vault, self.hosts.join(",").as_bytes()].concat();
+        raw.extend_from_slice(&check_of(&raw, self.vault.is_some()));
+        write!(f, "{prefix}{}", BASE32_NOPAD.encode(&raw))
     }
 }
 
@@ -75,23 +85,34 @@ impl FromStr for Invite {
 
     fn from_str(s: &str) -> Result<Self, BadInvite> {
         let s: String = s.split_whitespace().collect::<String>().to_uppercase();
-        let body = s.strip_prefix(PREFIX).filter(|b| b.len() <= 2048).ok_or(BadInvite)?;
+        let (body, has_vault) = s.strip_prefix(PREFIX).map(|b| (b, false)).or(s.strip_prefix(PREFIX_VAULT).map(|b| (b, true))).ok_or(BadInvite)?;
+        if body.len() > 2048 {
+            return Err(BadInvite);
+        }
         let raw = BASE32_NOPAD.decode(body.as_bytes()).map_err(|_| BadInvite)?;
         if raw.len() < FP_SIZE + SECRET_SIZE + CHECK_SIZE {
             return Err(BadInvite);
         }
         let (raw, check) = raw.split_at(raw.len() - CHECK_SIZE);
-        if Sha256::digest(raw)[..CHECK_SIZE] != *check {
+        if check_of(raw, has_vault) != *check {
             return Err(BadInvite);
         }
         let (fingerprint, rest) = raw.split_at(FP_SIZE);
-        let (secret, hosts) = rest.split_at(SECRET_SIZE);
+        let (secret, rest) = rest.split_at(SECRET_SIZE);
+        let (vault, hosts) = if has_vault { rest.split_first_chunk().map(|(key, rest)| (Some(*key), rest)).ok_or(BadInvite)? } else { (None, rest) };
         let hosts: Vec<String> = std::str::from_utf8(hosts).map_err(|_| BadInvite)?.split(',').map(str::to_owned).collect();
         if hosts.len() > MAX_HOSTS || !hosts.iter().all(|h| valid_host(h)) {
             return Err(BadInvite);
         }
-        Ok(Self { hosts, fingerprint: fingerprint.try_into().map_err(|_| BadInvite)?, secret: secret.try_into().map_err(|_| BadInvite)? })
+        Ok(Self { hosts, fingerprint: fingerprint.try_into().map_err(|_| BadInvite)?, secret: secret.try_into().map_err(|_| BadInvite)?, vault })
     }
+}
+
+/// The new kind also covers its prefix, so that one can't pass for the other.
+fn check_of(raw: &[u8], has_vault: bool) -> [u8; CHECK_SIZE] {
+    let prefix = if has_vault { PREFIX_VAULT } else { "" };
+    let sum = Sha256::digest([prefix.as_bytes(), raw].concat());
+    std::array::from_fn(|i| sum[i])
 }
 
 /// Accepts `name:port`, `ip:port` or `[ipv6]:port`.
@@ -125,6 +146,14 @@ mod tests {
         }
         assert_ne!(Invite::new(&fp, &[]).secret, invite.secret, "the secret repeats");
         assert!(!format!("{invite:?}").contains(&invite.secret_text()));
+
+        let with_key = invite.clone().with_vault([7; 32]);
+        let code = with_key.to_string();
+        assert!(code.starts_with("RUST2"));
+        assert_eq!(code.parse(), Ok(with_key));
+        for s in [code.replacen("RUST2", "RUST1", 1), invite.to_string().replacen("RUST1", "RUST2", 1), code[..code.len() - 2].to_owned()] {
+            assert_eq!(s.parse::<Invite>(), Err(BadInvite), "should have rejected {s:?}");
+        }
     }
 
     #[test]

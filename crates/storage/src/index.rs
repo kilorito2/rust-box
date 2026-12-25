@@ -3,8 +3,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rustbox_vault::Name;
 
-use crate::key::Name;
 use crate::{Error, Result};
 
 const SCHEMA: &str = "
@@ -108,10 +108,20 @@ impl Index {
         Ok(Some((size, chunks)))
     }
 
-    /// Finds a chunk that can be used again, and pins it.
-    pub fn reuse(&mut self, name: &Name) -> Result<Option<i64>> {
-        let found = self.db.prepare_cached("SELECT id FROM chunks WHERE name=? AND NOT damaged")?.query_row([&name[..]], |r| r.get(0)).optional()?;
-        if let Some(id) = found {
+    /// Whether there is a chunk that can be used again.
+    pub fn holds(&self, name: &Name) -> Result<bool> {
+        Ok(self.db.prepare_cached("SELECT EXISTS (SELECT 1 FROM chunks WHERE name=? AND NOT damaged)")?.query_row([&name[..]], |r| r.get(0))?)
+    }
+
+    pub fn name(&self, chunk: i64) -> Result<Name> {
+        Ok(self.db.prepare_cached("SELECT name FROM chunks WHERE id=?")?.query_row([chunk], |r| r.get(0))?)
+    }
+
+    /// Finds a chunk that can be used again, and pins it. Also returns its size.
+    pub fn reuse(&mut self, name: &Name) -> Result<Option<(i64, u64)>> {
+        let sql = "SELECT id, size FROM chunks WHERE name=? AND NOT damaged";
+        let found = self.db.prepare_cached(sql)?.query_row([&name[..]], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        if let Some((id, _)) = found {
             self.pin(id);
         }
         Ok(found)
@@ -144,9 +154,9 @@ impl Index {
         Ok(())
     }
 
-    /// Records a content, all or nothing. The pack has to be safe on the disk already.
-    /// Tells whether the pack is needed.
-    pub fn commit(&mut self, sha: &str, size: u64, parts: &[Part], new: &[Place]) -> Result<bool> {
+    /// Records new chunks and the content they are for, if there is one: all or nothing.
+    /// The pack has to be safe on the disk already. Tells whether the pack is needed.
+    pub fn commit(&mut self, new: &[Place], content: Option<(&str, u64, &[Part])>) -> Result<bool> {
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut ids = Vec::with_capacity(new.len());
         let mut used = false;
@@ -170,7 +180,9 @@ impl Index {
             }
         }
         // It may be there already: another upload got there first, or it was damaged.
-        if tx.execute("INSERT OR IGNORE INTO contents (sha256, size) VALUES (?, ?)", params![sha, size])? > 0 {
+        if let Some((sha, size, parts)) = content
+            && tx.execute("INSERT OR IGNORE INTO contents (sha256, size) VALUES (?, ?)", params![sha, size])? > 0
+        {
             let content = tx.last_insert_rowid();
             let mut insert = tx.prepare_cached("INSERT INTO parts VALUES (?, ?, ?)")?;
             for (n, part) in parts.iter().enumerate() {

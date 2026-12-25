@@ -31,8 +31,12 @@ struct Fixture {
 const SEALED: u64 = 29;
 
 fn start() -> Fixture {
+    start_as(false)
+}
+
+fn start_as(sealed: bool) -> Fixture {
     let dir = rustbox_testutil::dir();
-    let meta = Store::open(&dir.join("m.db")).unwrap();
+    let meta = Store::open_as(&dir.join("m.db"), sealed).unwrap();
     let (_, token) = meta.add_device("pc1").unwrap();
     let s = Server::new(Arc::new(meta), Disk::new(&dir.join("blobs"), &Key::random()).unwrap());
     let rt = Runtime::new().unwrap();
@@ -58,6 +62,7 @@ struct Answer {
     what: String,
     status: u16,
     body: String,
+    data: Bytes,
     headers: HeaderMap,
 }
 
@@ -78,10 +83,14 @@ type Pairs<'a> = &'a [(&'a str, &'a str)];
 impl Fixture {
     /// Sends a request as "pc1", unless `headers` says otherwise.
     fn send(&self, method: &str, route: &str, q: Pairs, body: &str, headers: Pairs) -> Answer {
+        self.rt.block_on(self.request(method, route, q, body.as_bytes(), headers))
+    }
+
+    fn send_data(&self, method: &str, route: &str, q: Pairs, body: &[u8], headers: Pairs) -> Answer {
         self.rt.block_on(self.request(method, route, q, body, headers))
     }
 
-    async fn request(&self, method: &str, route: &str, q: Pairs<'_>, body: &str, headers: Pairs<'_>) -> Answer {
+    async fn request(&self, method: &str, route: &str, q: Pairs<'_>, body: &[u8], headers: Pairs<'_>) -> Answer {
         let uri = format!("{route}?{}", query(q.iter().copied()));
         let mut req = Request::builder().method(method).uri(&uri).header("host", "test").header(CONNECTION, "close");
         if !headers.iter().any(|(k, _)| *k == "authorization") {
@@ -93,10 +102,11 @@ impl Fixture {
         let io = TokioIo::new(TcpStream::connect(self.addr).await.unwrap());
         let (mut client, connection) = hyper::client::conn::http1::handshake(io).await.unwrap();
         tokio::spawn(connection);
-        let res = client.send_request(req.body(Full::new(Bytes::from(body.to_owned()))).unwrap()).await.unwrap();
+        let res = client.send_request(req.body(Full::new(Bytes::copy_from_slice(body))).unwrap()).await.unwrap();
         let (parts, body) = res.into_parts();
-        let body = String::from_utf8(body.collect().await.unwrap().to_bytes().into()).unwrap();
-        Answer { what: format!("{method} {uri} {headers:?}"), status: parts.status.as_u16(), body, headers: parts.headers }
+        let data = body.collect().await.unwrap().to_bytes();
+        let body = String::from_utf8_lossy(&data).into_owned();
+        Answer { what: format!("{method} {uri} {headers:?}"), status: parts.status.as_u16(), body, data, headers: parts.headers }
     }
 
     fn put(&self, q: Pairs, body: &str) -> Answer {
@@ -307,7 +317,7 @@ fn same_content_at_once() {
     let hash = sum(&data);
     t.rt.block_on(async {
         let upload = async |path| {
-            t.request("PUT", route::CONTENT, &[("path", path)], &data, &[(header::SHA256, &hash)]).await.expect(200, "");
+            t.request("PUT", route::CONTENT, &[("path", path)], data.as_bytes(), &[(header::SHA256, &hash)]).await.expect(200, "");
         };
         tokio::join!(upload(paths[0]), upload(paths[1]), upload(paths[2]), upload(paths[3]));
     });
@@ -475,4 +485,134 @@ fn a_panic_is_a_failure() {
         ));
         assert!(failed(blocking(|| panic!("on purpose")).await));
     });
+}
+
+/// An upload in chunks: the list and those that come.
+fn in_parts(chunks: &[(parts::Name, &[u8], bool)]) -> Vec<u8> {
+    let list: Vec<_> = chunks.iter().map(|(name, _, comes)| (*name, *comes)).collect();
+    let mut out = parts::encode_list(&list);
+    for (_, data, _) in chunks.iter().filter(|c| c.2) {
+        out.extend((data.len() as u32).to_le_bytes());
+        out.extend(*data);
+    }
+    out
+}
+
+#[test]
+fn only_the_chunks_that_changed() {
+    let t = start();
+    let info: StoreInfo = serde_json::from_str(&t.get(route::STORE, &[]).expect(200, "").body).unwrap();
+    let cutter = t.s.disk.cutter();
+    assert_eq!(info, StoreInfo { sealed: false, cuts: Some(Cuts { seed: cutter.seed(), key: HEXLOWER.encode(cutter.key()) }) });
+
+    let (one, two) = ("one".repeat(1000), "two".repeat(1000));
+    t.put(&[("path", "one")], &one).expect(200, "");
+    let names = [cutter.name(one.as_bytes()), cutter.name(two.as_bytes())];
+    let ask = |q: Pairs, names: &[parts::Name]| t.send_data("POST", route::CHUNKS, q, names.as_flattened(), &[]);
+    assert_eq!(ask(&[("missing", "1")], &names).expect(200, "").body, "[1]\n");
+    ask(&[], &names).expect(404, code::CONTENT_MISSING);
+    let one_framed = [&3000u32.to_le_bytes()[..], one.as_bytes()].concat();
+    assert_eq!(ask(&[], &names[..1]).expect(200, "").data, one_framed);
+    ask(&[], &vec![names[0]; parts::MAX_ASK + 1]).expect(400, "too many");
+    t.send_data("POST", route::CHUNKS, &[], &[1; 33], &[]).expect(400, "incomplete");
+
+    let whole = [one.as_str(), &two, &one].concat();
+    let q = [("path", "a"), ("parts", "1")];
+    let put = |body: &[u8], sha: &str| t.send_data("PUT", route::CONTENT, &q, body, &[(header::SHA256, sha)]);
+    let (o, w) = ((names[0], one.as_bytes(), false), (names[1], two.as_bytes()));
+    put(&in_parts(&[o, (w.0, w.1, false), o]), &sum(&whole)).expect(404, code::CONTENT_MISSING);
+    let good = in_parts(&[o, (w.0, w.1, true), o]);
+    put(&good, &sum("other")).expect(422, code::HASH_MISMATCH);
+    put(&in_parts(&[o, (w.0, b"altered", true), o]), &sum(&whole)).expect(422, code::HASH_MISMATCH);
+    put(&good[..good.len() - 1], &sum(&whole)).expect(400, "incomplete");
+    put(&good[..3], &sum(&whole)).expect(400, "incomplete");
+    put(&u32::MAX.to_le_bytes(), &sum(&whole)).expect(400, "too many chunks");
+    put(&[&parts::encode_list(&[(w.0, true)])[..], &u32::MAX.to_le_bytes()].concat(), &sum(&whole)).expect(400, "too large");
+    put(&good, &sum(&whole)).expect(200, r#""size":9000"#);
+    t.get(route::CONTENT, &[("path", "a")]).expect(200, &whole);
+    assert_eq!((t.temporary(), lock(&t.s.busy).len()), (0, 0));
+
+    // And back: only the names, or everything without repeating.
+    let list = parts::encode_names(&[names[0], names[1], names[0]]);
+    let a = t.get(route::CONTENT, &[("path", "a"), ("parts", "list")]);
+    assert_eq!((a.header(header::PARTS), a.header(header::SHA256), &a.data[..]), ("list", sum(&whole).as_str(), &list[..]));
+    let a = t.get(route::CONTENT, &[("path", "a"), ("parts", "all")]);
+    let two_framed = [&3000u32.to_le_bytes()[..], two.as_bytes()].concat();
+    assert_eq!((a.header(header::PARTS), &a.data[..]), ("all", &[&list[..], &one_framed, &two_framed].concat()[..]));
+}
+
+/// If the connection is cut, what arrived counts for the next attempt.
+#[test]
+fn an_interrupted_upload_in_parts() {
+    let t = start();
+    let (one, two) = ("one".repeat(1000), "two".repeat(1000));
+    let names = [&one, &two].map(|c| t.s.disk.cutter().name(c.as_bytes()));
+    let body = in_parts(&[(names[0], one.as_bytes(), true), (names[1], two.as_bytes(), true)]);
+    let sha = sum(&[one.as_str(), &two].concat());
+    t.rt.block_on(async {
+        let mut stream = t.raw("PUT", "a&parts=1", &format!("{}: {sha}\r\ncontent-length: {}\r\n", header::SHA256, body.len())).await;
+        stream.write_all(&body[..body.len() - 10]).await.unwrap();
+        sleep(Duration::from_millis(100)).await;
+    });
+    eventually(&t.rt, "the upload is over", || lock(&t.s.busy).is_empty());
+    assert_eq!(t.s.disk.missing(&names).unwrap(), [1]);
+    t.get(route::CONTENT, &[("path", "a")]).expect(404, "");
+}
+
+#[test]
+fn encrypted_end_to_end() {
+    let t = start_as(true);
+    let secret = "S".repeat(16);
+    let pair = |vault: &str| {
+        let body = serde_json::to_string(&PairRequest { secret: secret.clone(), name: "pc".into(), vault: vault.into() }).unwrap();
+        t.send("POST", route::PAIR, &[], &body, &[("authorization", "")])
+    };
+    t.s.meta.add_invite(&secret, INVITE_TTL).unwrap();
+    pair("").expect(403, "update Rust Box");
+    let paired: PairResponse = serde_json::from_str(&pair("key").expect(200, "").body).unwrap();
+    assert!(paired.sealed);
+    let auth = format!("Bearer {}", paired.token);
+    let send = |method: &str, route: &str, q: Pairs, body: &[u8], more: Pairs| {
+        t.send_data(method, route, q, body, &[&[("authorization", auth.as_str()), (header::VAULT, "key")], more].concat())
+    };
+    t.send("GET", route::STATUS, &[], "", &[("authorization", &auth)]).expect(403, code::NEEDS_KEY);
+    t.send("GET", route::STATUS, &[], "", &[("authorization", &auth), (header::VAULT, "other")]).expect(403, code::NEEDS_KEY);
+    assert_eq!(send("GET", route::STORE, &[], b"", &[]).expect(200, "").body, "{\"isSealed\":true,\"cuts\":null}\n");
+
+    // Another device: registered by the first one, and only with the same key.
+    send("POST", route::INVITES, &[], br#"{"secret":"short"}"#, &[]).expect(400, "");
+    send("POST", route::INVITES, &[], format!(r#"{{"secret":"{secret}"}}"#).as_bytes(), &[]).expect(200, "{}");
+    pair("other").expect(403, code::NEEDS_KEY);
+    pair("key").expect(200, "pc 2");
+    let id = |name: &str| t.s.meta.devices().unwrap().iter().find(|d| d.name == name).unwrap().id.to_string();
+    send("DELETE", route::DEVICES, &[("id", &id("pc 2"))], b"", &[]).expect(200, "{}");
+    send("DELETE", route::DEVICES, &[("id", &id("pc"))], b"", &[]).expect(400, "itself");
+
+    let sha = sum("whatever");
+    let (sha_header, sealed) = ((header::SHA256, sha.as_str()), (header::SEALED, "secret name"));
+    let body = in_parts(&[([1; 32], b"unreadable", true)]);
+    let put = |q: Pairs, headers: Pairs| send("PUT", route::CONTENT, q, &body, headers);
+    put(&[("path", "d/f"), ("parts", "1")], &[sha_header]).expect(400, "end to end");
+    put(&[("path", "d/f")], &[sha_header, sealed]).expect(400, "end to end");
+    put(&[("path", "d/f"), ("parts", "1")], &[sha_header, sealed]).expect(409, code::FOLDER_MISSING);
+    send("PUT", route::CONTENT, &[("path", "d"), ("dir", "1")], b"", &[sealed]).expect(200, "secret name");
+    put(&[("path", "d/f"), ("parts", "1")], &[sha_header, sealed]).expect(200, r#""size":10"#);
+    let a = send("GET", route::CONTENT, &[("path", "d/f"), ("parts", "all")], b"", &[]).expect(200, "unreadable");
+    assert_eq!((a.header(header::SEALED), a.header(header::PARTS)), ("secret name", "all"));
+    send("POST", route::RESTORE, &[("path", "d/f"), ("version", "1")], b"", &[]).expect(400, "");
+    send("DELETE", route::CONTENT, &[("path", "d/f"), ("baseVersion", "1")], b"", &[]).expect(400, "");
+    send("DELETE", route::CONTENT, &[("path", "d/f"), ("baseVersion", "1")], b"", &[(header::SEALED, "gone")]).expect(200, "gone");
+    send("DELETE", route::TRASH, &[], b"", &[]).expect(400, "");
+    assert_eq!(send("DELETE", route::TRASH, &[("all", "1")], b"", &[]).expect(200, "freedBytes").status, 200);
+    assert_eq!(t.s.disk.stored().unwrap(), 0);
+}
+
+/// Where the files belong to somebody's computer, the rest can't manage it.
+#[test]
+fn only_the_owner_manages() {
+    let t = start();
+    for (method, route, q) in [("POST", route::INVITES, &[][..]), ("DELETE", route::DEVICES, &[("id", "1")][..]), ("DELETE", route::TRASH, &[("all", "1")][..])]
+    {
+        t.send(method, route, q, r#"{"secret":"0123456789abcdef"}"#, &[]).expect(403, "stores the files");
+    }
 }

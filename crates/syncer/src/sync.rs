@@ -126,7 +126,7 @@ impl Cycle {
                     return Ok(true);
                 }
                 let (task, remote) = (t.clone(), t.remote()?);
-                let e = match self.remote.delete(&remote.path, remote.version).await {
+                let e = match self.remote.delete(remote).await {
                     // Another device put something inside: the folder comes back with it.
                     Err(e) if e.has_code(code::PATH_COLLISION) => return Ok(false),
                     e => e?,
@@ -135,7 +135,7 @@ impl Cycle {
                 Ok(false)
             }
             Action::Upload => {
-                let e = self.remote.put(t.base_version(), t.local()?).await?;
+                let e = self.write(t).await?;
                 self.with_core(move |core| core.uploaded(&task, e)).await?;
                 Ok(false)
             }
@@ -176,14 +176,7 @@ impl Cycle {
         self.shared.working(&t.path);
         let task = t.clone();
         if t.action == Action::Upload {
-            let (base, local) = (t.base_version(), t.local()?);
-            if self.with_core(move |core| Ok(core.try_link(task.local()?))).await? {
-                match self.remote.put(base, local).await {
-                    Err(e) if e.has_code(code::CONTENT_MISSING) => {}
-                    e => return e.map(Moved::Uploaded),
-                }
-            }
-            return self.remote.upload(self.folder.clone(), base, local).await.map(Moved::Uploaded);
+            return self.write(&t).await.map(Moved::Uploaded);
         }
         let remote = t.remote()?;
         if let Some(trashed) = self.with_core(move |core| Ok(core.in_trash(&task.remote()?.sha256))).await? {
@@ -193,7 +186,41 @@ impl Cycle {
                 return Ok(Moved::Downloaded(staged));
             }
         }
-        self.remote.download(self.folder.clone(), &remote.path).await.map(Moved::Downloaded)
+        self.remote.download(self.folder.clone(), remote, t.local().ok(), &self.stop).await.map(Moved::Downloaded)
+    }
+
+    /// Writes what is here to the server.
+    async fn write(&self, t: &Arc<Task>) -> Result<Entry, Fault> {
+        match self.write_once(t).await {
+            Err(e) if e.has_code(code::FOLDER_MISSING) => {}
+            result => return result,
+        }
+        // Without knowing its name, the server can't bring back a folder that another
+        // device deleted.
+        let task = t.clone();
+        for (folder, base) in self.with_core(move |core| Ok(core.missing_parents(&task.path))).await? {
+            let e = self.remote.put(base, &folder).await?;
+            self.with_core(move |core| {
+                core.learn(e);
+                Ok(())
+            })
+            .await?;
+        }
+        self.write_once(t).await
+    }
+
+    async fn write_once(&self, t: &Arc<Task>) -> Result<Entry, Fault> {
+        let (base, local, task) = (t.base_version(), t.local()?, t.clone());
+        if local.found.is_dir {
+            return self.remote.put(base, local).await;
+        }
+        if self.with_core(move |core| Ok(core.try_link(task.local()?))).await? {
+            match self.remote.put(base, local).await {
+                Err(e) if e.has_code(code::CONTENT_MISSING) => {}
+                e => return e,
+            }
+        }
+        self.remote.upload(self.folder.clone(), base, local, &self.stop).await
     }
 
     /// Publishes and records the result of a transfer.

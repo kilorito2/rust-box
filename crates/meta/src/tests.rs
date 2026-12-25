@@ -190,13 +190,13 @@ fn devices() {
     let mut s = open(&dir);
     let clock = stop_clock(&mut s, OffsetDateTime::now_utc());
     s.add_invite("secret", HOUR).unwrap();
-    assert!(matches!(s.redeem("other", "pc1"), Err(Error::BadInvite)));
-    assert!(s.redeem("secret", "../x").is_err());
-    let (d, token) = s.redeem("secret", "Laptop").unwrap(); // the failed attempt didn't use it up
-    assert!(matches!(s.redeem("secret", "pc2"), Err(Error::BadInvite)), "single use");
+    assert!(matches!(s.redeem("other", "pc1", ""), Err(Error::BadInvite)));
+    assert!(s.redeem("secret", "../x", "").is_err());
+    let (d, token) = s.redeem("secret", "Laptop", "").unwrap(); // the failed attempt didn't use it up
+    assert!(matches!(s.redeem("secret", "pc2", ""), Err(Error::BadInvite)), "single use");
     s.add_invite("old", HOUR).unwrap();
     advance(&clock, 2 * HOUR);
-    assert!(matches!(s.redeem("old", "pc2"), Err(Error::BadInvite)));
+    assert!(matches!(s.redeem("old", "pc2", ""), Err(Error::BadInvite)));
 
     let (d2, token2) = s.add_device("LAPTOP").unwrap();
     assert!(d2.name == "LAPTOP 2" && token != token2, "second device: {d2:?}");
@@ -283,7 +283,7 @@ fn upgrade() {
         assert_eq!((e.modified_at, e.mtime), (from_ms(1000), if schema > 1 { 1_700_000_000_000 } else { 0 }));
         if schema > 1 {
             assert_eq!(s.authenticate("secret").unwrap().name, "Pc1");
-            assert_eq!(s.redeem("secret", "pc1").unwrap().0.name, "pc1 2");
+            assert_eq!(s.redeem("secret", "pc1", "").unwrap().0.name, "pc1 2");
         }
         s.db().pragma_update(None, "user_version", 99).unwrap();
         drop(s);
@@ -304,14 +304,14 @@ fn stored_like_go() {
         db.query_row(sql, [], |r| (0..r.as_ref().column_count()).map(|i| Ok(r.get_ref(i)?.data_type())).collect::<rusqlite::Result<Vec<_>>>()).unwrap()
     };
     use Type::{Blob, Integer as Int, Text};
-    // seq, key, path, size, sha256, version, deleted, client, modified_at, is_dir, mtime, purged
-    assert_eq!(types("SELECT * FROM versions"), [Int, Text, Text, Int, Text, Int, Int, Text, Int, Int, Int, Int]);
+    // seq, key, path, size, sha256, version, deleted, client, modified_at, is_dir, mtime, purged, sealed
+    assert_eq!(types("SELECT * FROM versions"), [Int, Text, Text, Int, Text, Int, Int, Text, Int, Int, Int, Int, Text]);
     assert_eq!(types("SELECT key, seq, deleted FROM files"), [Text, Int, Int]);
     assert_eq!(types("SELECT id, name, name_key, token_hash, created_at, last_seen FROM devices"), [Int, Text, Text, Blob, Int, Int]);
     assert_eq!(types("SELECT secret_hash, expires_at FROM invites"), [Blob, Int]);
     let pragma = |name: &str| db.pragma_query_value(None, name, |r| r.get::<_, rusqlite::types::Value>(0)).unwrap();
     assert_eq!(pragma("journal_mode"), "wal".to_owned().into());
-    assert_eq!((pragma("synchronous"), pragma("foreign_keys"), pragma("user_version")), (2.into(), 1.into(), 2.into()));
+    assert_eq!((pragma("synchronous"), pragma("foreign_keys"), pragma("user_version")), (2.into(), 1.into(), 3.into()));
 }
 
 /// A panic with the database in hand undoes its transaction and doesn't lock out the rest.
@@ -348,4 +348,66 @@ fn from_several_threads() {
     let last = s.get("x").unwrap().version;
     assert!(last >= 1 && s.versions("x", 100).unwrap().len() as i64 == last);
     assert!(won >= last, "{won} accepted, {last} recorded");
+}
+
+#[test]
+fn sealed_files() {
+    let dir = dir();
+    let s = Store::open_as(&file(&dir), true).unwrap();
+    assert!(s.sealed());
+    drop(s);
+    let s = open(&dir);
+    assert!(s.sealed(), "it stays as it was created");
+    drop(open(&rustbox_testutil::dir()));
+
+    let with = |w: Write, sealed: &str| Write { sealed: sealed.into(), ..w };
+    assert!(matches!(s.put(&with(w("x/a", 0, "a", "pc"), "1")), Err(Error::FolderMissing)));
+    assert!(matches!(s.check_put(&with(w("x/a", 0, "a", "pc"), "1")), Err(Error::FolderMissing)));
+    s.put(&with(folder("x", 0), "dir")).unwrap();
+    assert_eq!(s.put(&with(w("x/a", 0, "a", "pc"), "1")).unwrap().sealed, "1");
+    assert_eq!(s.put(&with(w("x/a", 0, "a", "pc"), "again")).unwrap().sealed, "1", "the reply was lost");
+    // The same content over the current version: another name, as far as anyone can tell here.
+    let e = s.put(&with(w("x/a", 1, "a", "pc"), "2")).unwrap();
+    assert_eq!((e.version, e.sealed.as_str()), (2, "2"));
+    let e = s.delete_sealed("x/a", 2, "pc", "gone").unwrap();
+    assert_eq!((e.version, e.sealed.as_str(), e.sha256), (3, "gone", sha("a")));
+    s.delete_sealed("x", 1, "pc", "gone too").unwrap();
+    assert!(matches!(s.put(&with(w("x/a", 3, "a", "pc"), "4")), Err(Error::FolderMissing)));
+    let sealed = |l: &[Entry]| l.iter().map(|e| e.sealed.clone()).collect::<Vec<_>>().join(" ");
+    assert_eq!(sealed(&s.changes(0, 10).unwrap().changes), "gone gone too");
+    assert_eq!(sealed(&s.versions("x/a", 10).unwrap()), "gone 2 1");
+    assert_eq!(sealed(&s.trash(10).unwrap().files), "gone");
+}
+
+#[test]
+fn an_existing_database_never_becomes_sealed() {
+    let dir = dir();
+    drop(open(&dir));
+    let s = Store::open_as(&file(&dir), true).unwrap();
+    assert!(!s.sealed());
+    s.add_invite("secret", HOUR).unwrap();
+    s.redeem("secret", "pc", "whatever").unwrap();
+    s.check_vault("").unwrap();
+}
+
+#[test]
+fn only_devices_with_the_key() {
+    let dir = dir();
+    let s = Store::open_as(&file(&dir), true).unwrap();
+    s.add_invite("secret", HOUR).unwrap();
+    assert!(matches!(s.redeem("other", "pc", "key"), Err(Error::BadInvite)));
+    assert!(matches!(s.redeem("secret", "pc", ""), Err(Error::Outdated)));
+    let (_, lost) = s.redeem("secret", "pc", "lost").unwrap();
+    // The first device never knew: another key can still be chosen.
+    s.add_invite("secret", HOUR).unwrap();
+    let (_, token) = s.redeem("secret", "pc", "key").unwrap();
+    assert!(s.authenticate(&lost).is_err());
+    s.authenticate(&token).unwrap();
+    s.check_vault("key").unwrap();
+    assert!(matches!(s.check_vault("lost"), Err(Error::NeedsKey)));
+    assert!(matches!(s.check_vault(""), Err(Error::Outdated)));
+    // From the first time it's used, no more.
+    s.add_invite("secret", HOUR).unwrap();
+    assert!(matches!(s.redeem("secret", "pc2", "mine"), Err(Error::NeedsKey)));
+    assert_eq!(s.redeem("secret", "pc2", "key").unwrap().0.name, "pc2", "the failed attempts used the code up");
 }

@@ -1,6 +1,5 @@
 //! Every operation on the synced folder. They all block.
 
-use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
@@ -22,6 +21,7 @@ use crate::Error;
 use crate::decide::Base;
 use crate::fault::Fault;
 use crate::os::{hide, is_missing};
+use crate::parts::Recipe;
 use crate::root::{Kind, Meta, Root, from_unix_millis, unix_nanos};
 use crate::scan::{Found, ignored};
 
@@ -246,10 +246,39 @@ impl Folder {
     /// its original time. `chunks` ends in `None`; if it's cut before that, whoever was
     /// sending gave up.
     pub fn stage(self: &Arc<Self>, content: Content, chunks: mpsc::Receiver<Option<Bytes>>) -> Result<Staged, Fault> {
+        self.write_temp(content, |_, each| {
+            let mut chunks = chunks;
+            while let Some(chunk) = chunks.blocking_recv().ok_or(Fault::Canceled)? {
+                each(&chunk)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The same for content in chunks: `chunks` only brings those `recipe` lacks.
+    pub fn stage_parts(self: &Arc<Self>, content: Content, recipe: &Recipe, chunks: mpsc::Receiver<Option<Bytes>>) -> Result<Staged, Fault> {
+        self.write_temp(content, |tmp, each| recipe.follow(&self.root.open_file(tmp)?, chunks, each))
+    }
+
+    /// Writes the whole content and makes sure it's on the disk before closing the file.
+    fn write_temp(
+        self: &Arc<Self>,
+        content: Content,
+        write: impl FnOnce(&str, &mut dyn FnMut(&[u8]) -> Result<(), Fault>) -> Result<(), Fault>,
+    ) -> Result<Staged, Fault> {
         let tmp = temp_name();
-        let file = self.root.create_new(&tmp)?;
+        let mut file = self.root.create_new(&tmp)?;
         let mut staged = Staged { tmp, base: content.base, info: Found::default(), folder: self.clone() };
-        fill(file, &staged.base.hash, chunks)?;
+        let mut hash = Sha256::new();
+        write(&staged.tmp, &mut |data| {
+            hash.update(data);
+            Ok(file.write_all(data)?)
+        })?;
+        if HEXLOWER.encode(&hash.finalize()) != staged.base.hash {
+            return Err(anyhow!("the downloaded content arrived damaged").into());
+        }
+        file.sync_all()?;
+        drop(file);
         staged.finish(content.mtime)?;
         Ok(staged)
     }
@@ -292,20 +321,6 @@ impl Staged {
         self.info = Found { size: meta.size, mtime: meta.mtime, ..Found::default() };
         Ok(())
     }
-}
-
-/// Writes the whole content and makes sure it's on the disk before closing the file.
-fn fill(mut file: File, want: &str, mut chunks: mpsc::Receiver<Option<Bytes>>) -> Result<(), Fault> {
-    let mut hash = Sha256::new();
-    while let Some(chunk) = chunks.blocking_recv().ok_or(Fault::Canceled)? {
-        file.write_all(&chunk)?;
-        hash.update(&chunk);
-    }
-    if HEXLOWER.encode(&hash.finalize()) != want {
-        return Err(anyhow!("the downloaded content arrived damaged").into());
-    }
-    file.sync_all()?;
-    Ok(())
 }
 
 fn temp_name() -> String {

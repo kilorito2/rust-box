@@ -13,6 +13,10 @@ unsafe_op_in_unsafe_fn = "warn"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 
+# Hashing, cutting and compressing are too slow for the tests otherwise.
+[profile.dev.package."*"]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 codegen-units = 4

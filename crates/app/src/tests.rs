@@ -323,6 +323,113 @@ fn recovers_the_main_copy_with_its_key() {
     a.wait("the history can be read", || a.has("note.txt", "one"));
 }
 
+/// A server that only keeps the files, encrypted end to end: like one that is rented.
+struct Rented {
+    host: Option<rustbox_host::Host>,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl Rented {
+    fn open(dir: &Path) -> Rented {
+        let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let host = runtime.block_on(async {
+            let host = rustbox_host::Host::open_as(dir, true).await.unwrap();
+            host.listen("127.0.0.1:0").await.unwrap();
+            host
+        });
+        Rented { host: Some(host), runtime }
+    }
+
+    fn invite(&self) -> String {
+        self.runtime.block_on(self.host.as_ref().unwrap().invite(&["127.0.0.1".into()], &[])).unwrap()
+    }
+}
+
+impl Drop for Rented {
+    fn drop(&mut self) {
+        self.runtime.block_on(self.host.take().unwrap().close());
+    }
+}
+
+#[test]
+fn encrypted_end_to_end() {
+    let _alone = lock(&SERVERS);
+    let data = rustbox_testutil::dir();
+    let server = Rented::open(&data.join("data"));
+    let (mut a, b) = (Machine::new(), Machine::new());
+    a.post("/api/setup", json!({ "role": "member", "dir": a.dir, "name": "Home PC", "code": server.invite() }));
+    a.ready();
+    let s = a.state();
+    assert_eq!((&s["host"], &s["vault"]), (&Value::Null, &json!({ "needsKey": false, "isKeySaved": false })));
+    let config = fs::read_to_string(a.home.join("config.json")).unwrap();
+    assert!(config.contains("vaultKey") && (!cfg!(windows) || config.contains("dpapi:")), "{config}");
+    let key = a.post("/api/recovery-key", Value::Null)["key"].as_str().unwrap().to_owned();
+    a.post("/api/settings", json!({ "keySaved": true }));
+    assert_eq!(a.state()["vault"]["isKeySaved"], true);
+
+    // The codes of the server don't carry the key; those of a device do.
+    let join = |code: &str, key: &str| json!({ "role": "member", "dir": b.dir, "name": "Laptop", "code": code, "key": key });
+    let code = server.invite();
+    b.refuse("/api/setup", join(&code, ""), "recovery key");
+    b.refuse("/api/setup", join(&code, "RUSTKEY1"), "recovery key isn't valid");
+    b.post("/api/setup", join(&code, &key));
+    b.ready();
+    b.post("/api/disconnect", Value::Null);
+    let code = a.post("/api/invite", Value::Null)["code"].as_str().unwrap().to_owned();
+    assert!(code.starts_with("RUST2"));
+    b.post("/api/setup", join(&code, ""));
+    b.ready();
+
+    a.write("Docs/plan.txt", "one");
+    b.wait("reaches the laptop", || b.has("Docs/plan.txt", "one"));
+    b.write("Docs/plan.txt", "three");
+    a.wait("comes back to the PC", || a.has("Docs/plan.txt", "three"));
+    a.server("summary", |s| s["fileCount"] == 1 && count(&s["devices"]) == 3 && s["activity"][0]["path"] == "Docs/plan.txt");
+    assert_eq!(b.get("/api/files")["files"][0]["path"], "Docs");
+    assert_eq!(b.get("/api/files?folder=Docs")["files"][0]["size"], 5);
+    assert_eq!(count(&b.get("/api/files?q=PLAN")["files"]), 1);
+    assert_eq!(count(&b.get("/api/history?days=14&offset=0")["rows"]), 2);
+    assert_eq!(count(&b.get("/api/versions?path=Docs/plan.txt")["files"]), 2);
+    let url = b.post("/api/download", json!({ "path": "Docs/plan.txt", "version": 1 }))["url"].as_str().unwrap().to_owned();
+    let res = send(&b.addr, "GET", &url, &[], b"", Duration::from_secs(20)).unwrap();
+    assert!(res.body == b"one" && res.head.to_lowercase().contains("content-length: 3"), "{:?} {}", res.body, res.head);
+    b.post("/api/restore", json!({ "path": "Docs/plan.txt", "version": 1 }));
+    a.wait("restored version", || a.has("Docs/plan.txt", "one"));
+
+    fs::remove_dir_all(a.dir.join("Docs")).unwrap();
+    b.wait("gets deleted", || b.gone("Docs"));
+    let list = b.get("/api/trash");
+    assert_eq!(list["files"][0]["path"], "Docs/plan.txt");
+    b.post("/api/restore", json!({ "path": "Docs/plan.txt", "version": list["files"][0]["version"] }));
+    a.wait("comes out of the trash", || a.has("Docs/plan.txt", "one"));
+    b.wait("comes out of the trash", || b.has("Docs/plan.txt", "one"));
+    fs::remove_file(a.dir.join("Docs/plan.txt")).unwrap();
+    b.wait("gets deleted again", || b.gone("Docs/plan.txt"));
+    assert!(b.post("/api/trash/empty", json!({ "all": true }))["freedBytes"].as_u64() > Some(0));
+    assert_eq!(count(&b.get("/api/trash")["files"]), 0);
+
+    // This Windows account can't read the key anymore.
+    a.stop();
+    let mut config: Value = serde_json::from_slice(&fs::read(a.home.join("config.json")).unwrap()).unwrap();
+    config["vaultKey"] = "dpapi:AAAA".into();
+    fs::write(a.home.join("config.json"), config.to_string()).unwrap();
+    a.start();
+    a.wait("asks for the key", || a.state()["vault"]["needsKey"] == true);
+    assert_eq!(a.phase(), "error");
+    let other = "RUSTKEY1-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAG-M2D2"; // 32 zeros
+    a.refuse("/api/recover", json!({ "code": other }), "key");
+    assert_eq!(a.state()["vault"]["needsKey"], true);
+    a.write("new.txt", "x");
+    a.post("/api/recover", json!({ "code": key }));
+    a.ready();
+    b.wait("carries on", || b.has("new.txt", "x"));
+
+    let devices = b.state()["server"]["devices"].clone();
+    let home = devices.as_array().unwrap().iter().find(|d| d["name"] == "Home PC").unwrap();
+    b.post("/api/devices/remove", json!({ "id": home["id"] }));
+    a.wait("finds out", || a.phase() == "unlinked");
+}
+
 #[test]
 fn panel_is_private() {
     let mut a = Machine::new();
@@ -486,7 +593,7 @@ fn state_before_setting_up() {
     let want = json!({
         "version": "test", "os": std::env::consts::OS, "role": "", "device": "", "dir": "", "paused": false,
         "sync": { "phase": "starting", "total": 0, "done": 0, "current": "", "problems": [], "error": "", "lastOk": null },
-        "server": null, "host": null, "isFolderMissing": false, "keepDays": 0, "autostart": true, "canPickFolder": true, "suggest": null,
+        "server": null, "host": null, "vault": null, "isFolderMissing": false, "keepDays": 0, "autostart": true, "canPickFolder": true, "suggest": null,
     });
     assert_eq!(s, want);
     assert_eq!(a.app().summary(), (None, "Not set up yet"));

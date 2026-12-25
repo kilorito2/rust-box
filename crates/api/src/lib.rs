@@ -1,6 +1,7 @@
 //! The HTTP contract shared by the server and the client.
 
 mod invite;
+pub mod parts;
 mod path;
 
 pub use invite::{BadInvite, Fingerprint, Invite, valid_host};
@@ -21,7 +22,8 @@ pub mod route {
     pub const VERSIONS: &str = "/api/v1/files/versions";
     /// GET `?folder=` or `?q=`: folder contents or search.
     pub const FILES: &str = "/api/v1/files";
-    /// GET: deleted files that can be recovered.
+    /// GET: deleted files that can be recovered. DELETE `?path=` or `?all=1`: removes them
+    /// for good, with the same restriction as [`INVITES`].
     pub const TRASH: &str = "/api/v1/trash";
     /// GET `?since=`: changes, deletions included.
     pub const CHANGES: &str = "/api/v1/changes";
@@ -29,6 +31,15 @@ pub mod route {
     pub const STATUS: &str = "/api/v1/status";
     /// GET `?days=&offset=`: changes per day and device.
     pub const HISTORY: &str = "/api/v1/history";
+    /// GET: how contents are stored, to be able to send only the chunks that changed.
+    pub const STORE: &str = "/api/v1/store";
+    /// POST names of chunks: returns the chunks or, with `?missing=1`, which ones it lacks.
+    pub const CHUNKS: &str = "/api/v1/chunks";
+    /// POST: registers an invitation made by a linked device. Like the next one, only where
+    /// contents are encrypted end to end: there, the server is nobody's computer.
+    pub const INVITES: &str = "/api/v1/invites";
+    /// DELETE `?id=`: unlinks a device.
+    pub const DEVICES: &str = "/api/v1/devices";
 }
 
 /// Custom headers.
@@ -39,6 +50,13 @@ pub mod header {
     pub const VERSION: &str = "x-rustbox-version";
     /// Original modification time, in Unix milliseconds.
     pub const MTIME: &str = "x-rustbox-mtime";
+    /// The body is made of chunks, as [`crate::parts`] tells: `list` only holds their names;
+    /// `all`, also what's in them.
+    pub const PARTS: &str = "x-rustbox-parts";
+    /// See [`crate::Entry::sealed`].
+    pub const SEALED: &str = "x-rustbox-sealed";
+    /// Proves that a device has the key of the files, without giving it away.
+    pub const VAULT: &str = "x-rustbox-vault";
 }
 
 /// Error codes the client tells apart.
@@ -52,6 +70,10 @@ pub mod code {
     pub const CONTENT_MISSING: &str = "CONTENT_MISSING";
     pub const BAD_INVITE: &str = "BAD_INVITE";
     pub const NO_SPACE: &str = "NO_SPACE";
+    /// The folder that contains it isn't there, and the server can't make up its name.
+    pub const FOLDER_MISSING: &str = "FOLDER_MISSING";
+    /// The device doesn't have the key that these files are encrypted with.
+    pub const NEEDS_KEY: &str = "NEEDS_KEY";
     pub const INTERNAL: &str = "INTERNAL";
 }
 
@@ -76,6 +98,10 @@ pub struct Entry {
     /// File time on the source device; 0 = unknown.
     #[serde(rename = "mtimeMs")]
     pub mtime: i64,
+    /// With end-to-end encryption, what only the devices can read. `path` and `sha256` are
+    /// then codes that tell the server nothing.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sealed: String,
 }
 
 /// A list of entries. `more` means there are more than fit.
@@ -136,11 +162,35 @@ pub struct Status {
     pub activity: Vec<Entry>,
 }
 
+/// How a server stores contents.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoreInfo {
+    /// Contents are encrypted end to end, so each device works out the rest from its key.
+    #[serde(rename = "isSealed")]
+    pub sealed: bool,
+    pub cuts: Option<Cuts>,
+}
+
+/// How contents are cut into chunks and how these are named.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cuts {
+    pub seed: u64,
+    /// In hexadecimal.
+    pub key: String,
+}
+
 /// Trades in an invitation.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct PairRequest {
     pub secret: String,
     pub name: String,
+    /// See [`header::VAULT`]. Older devices don't send it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub vault: String,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
 }
 
 /// Delivers the device key. `name` may differ from the requested one if another
@@ -149,6 +199,15 @@ pub struct PairRequest {
 pub struct PairResponse {
     pub name: String,
     pub token: String,
+    /// The files are encrypted end to end, with the key of the request.
+    #[serde(default, rename = "isSealed", skip_serializing_if = "is_false")]
+    pub sealed: bool,
+}
+
+/// Registers an invitation.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct InviteRequest {
+    pub secret: String,
 }
 
 /// The one shape of every error response.

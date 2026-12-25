@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -8,22 +8,17 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use data_encoding::HEXLOWER;
-use fastcdc::v2020::{FastCDC, Normalization};
 use rustbox_api::valid_sha256;
+use rustbox_vault::{Cipher, Cutter, Cutting, Name};
 use sha2::{Digest, Sha256};
 
 use crate::index::{Index, Part, Place};
-use crate::key::{Cipher, Name};
 use crate::{Error, Key, Result};
 
 const TEMP_PREFIX: &str = "upload-";
 
-/// Sizes of the chunks. Smaller ones save more when a file changes a little; larger ones
-/// compress better and are fewer to keep track of. Changing them only means that what is
-/// already stored isn't recognized as repeated.
-const MIN_CHUNK: usize = 256 << 10;
-const AVG_CHUNK: usize = 1 << 20;
-const MAX_CHUNK: usize = 4 << 20;
+/// How much is read at a time.
+const PIECE: usize = 1 << 20;
 
 /// A content-addressed store in a local folder. The key is the SHA-256 in hexadecimal, so
 /// a content never changes or gets overwritten.
@@ -42,7 +37,7 @@ impl Disk {
     /// Prepares the folder and discards uploads that were left half done.
     pub fn new(dir: &Path, key: &Key) -> Result<Disk> {
         create_dir(&dir.join("tmp"))?;
-        let cipher = Cipher::new(key);
+        let cipher = Cipher::store(key);
         let index = Index::open(&dir.join("index.db"), &cipher.check)?;
         let store = Store { dir: dir.to_owned(), cipher, index: Mutex::new(index) };
         for f in fs::read_dir(dir.join("tmp"))?.flatten() {
@@ -60,18 +55,56 @@ impl Disk {
     /// Starts receiving a content.
     pub fn upload(&self, sha: &str) -> Result<Upload> {
         check(sha)?;
-        let pack = Pack::create(&self.store.dir)?;
-        Ok(Upload {
-            store: self.store.clone(),
-            sha: sha.to_owned(),
-            hash: Sha256::new(),
-            size: 0,
-            waiting: Vec::new(),
-            pack,
-            parts: Vec::new(),
-            new: Vec::new(),
-            seen: HashMap::new(),
-        })
+        let cutting = Cutting::new(&self.store.cipher.cutter);
+        Ok(Upload { sha: sha.to_owned(), hash: Sha256::new(), size: 0, cutting, parts: Vec::new(), intake: Intake::new(&self.store)? })
+    }
+
+    /// How contents are cut here, so that others can do it the same way.
+    pub fn cutter(&self) -> &Cutter {
+        &self.store.cipher.cutter
+    }
+
+    /// The positions of the chunks that aren't stored.
+    pub fn missing(&self, names: &[Name]) -> Result<Vec<usize>> {
+        let mut missing = Vec::new();
+        for (i, name) in names.iter().enumerate() {
+            let holds = self.store.index().holds(name)?;
+            if !holds {
+                missing.push(i);
+            }
+        }
+        Ok(missing)
+    }
+
+    /// Starts receiving a content that comes already cut: its chunks in order, and which of
+    /// them are on their way. The rest have to be here already; otherwise it fails with
+    /// [`Error::Missing`]. If they are `opaque`, whoever sends them encrypted them and only
+    /// they can check them.
+    pub fn assemble(&self, sha: &str, list: &[(Name, bool)], opaque: bool) -> Result<Assembly> {
+        check(sha)?;
+        let mut intake = Intake::new(&self.store)?;
+        let mut coming = VecDeque::new();
+        let mut expected = HashSet::new();
+        for (name, comes) in list {
+            if *comes && expected.insert(*name) {
+                coming.push_back(*name);
+            } else if !expected.contains(name) && intake.known(name)?.is_none() {
+                return Err(Error::Missing);
+            }
+        }
+        let order = list.iter().map(|(name, _)| *name).collect();
+        Ok(Assembly { sha: sha.to_owned(), order, hashed: 0, hash: Sha256::new(), coming, opaque, intake })
+    }
+
+    /// Some chunks, each one with its size in front, to be read from beginning to end.
+    pub fn chunks(&self, names: &[Name]) -> Result<Content> {
+        let mut chunks = Chunks::new(&self.store, Vec::new());
+        chunks.framed = true;
+        for name in names {
+            let found = self.store.index().reuse(name)?;
+            chunks.chunks.push(found.ok_or(Error::Missing)?.0);
+        }
+        Ok(Content { size: 0, from: Source::Chunks(chunks) })
     }
 
     pub fn open(&self, sha: &str) -> Result<Content> {
@@ -79,7 +112,7 @@ impl Disk {
         for _ in 0..2 {
             let found = self.store.index().read(sha)?;
             if let Some((size, chunks)) = found {
-                return Ok(Content { size, from: Source::Chunks(Chunks { store: self.store.clone(), chunks, next: 0, data: Vec::new(), at: 0 }) });
+                return Ok(Content { size, from: Source::Chunks(Chunks::new(&self.store, chunks)) });
             }
             match File::open(self.store.whole(sha)) {
                 Err(e) if e.kind() == ErrorKind::NotFound => {} // it may have just been converted
@@ -192,7 +225,7 @@ impl Disk {
         if stored.is_none() {
             let mut upload = self.upload(sha)?;
             let mut file = File::open(path)?;
-            let mut data = vec![0; AVG_CHUNK];
+            let mut data = vec![0; PIECE];
             loop {
                 let n = file.read(&mut data)?;
                 if n == 0 {
@@ -353,94 +386,192 @@ impl Drop for Pack {
     }
 }
 
-/// A content being received. Dropping it leaves no trace.
-pub struct Upload {
+/// New chunks on their way to the store. Dropping it leaves no trace.
+struct Intake {
     store: Arc<Store>,
+    pack: Pack,
+    new: Vec<Place>,
+    /// The chunks that can be counted on and their size. A content may repeat itself.
+    seen: HashMap<Name, (Part, u64)>,
+}
+
+impl Intake {
+    fn new(store: &Arc<Store>) -> Result<Intake> {
+        Ok(Intake { store: store.clone(), pack: Pack::create(&store.dir)?, new: Vec::new(), seen: HashMap::new() })
+    }
+
+    /// Finds a chunk among those stored and those that just arrived.
+    fn known(&mut self, name: &Name) -> Result<Option<(Part, u64)>> {
+        if let Some(found) = self.seen.get(name) {
+            return Ok(Some(*found));
+        }
+        let stored = self.store.index().reuse(name)?.map(|(id, size)| (Part::Stored(id), size));
+        if let Some(found) = stored {
+            self.seen.insert(*name, found);
+        }
+        Ok(stored)
+    }
+
+    fn add(&mut self, name: Name, chunk: &[u8], opaque: bool) -> Result<Part> {
+        if let Some((part, _)) = self.known(&name)? {
+            return Ok(part);
+        }
+        let cipher = &self.store.cipher;
+        let sealed = if opaque { cipher.seal_as_is(&name, chunk) } else { cipher.seal(&name, chunk) }?;
+        let start = self.pack.add(&sealed)?;
+        let part = Part::New(self.new.len());
+        self.seen.insert(name, (part, chunk.len() as u64));
+        self.new.push(Place { name, pack: self.pack.name.clone(), start, stored: sealed.len(), size: chunk.len() });
+        Ok(part)
+    }
+
+    /// Reads back something it just received or that was stored.
+    fn read(&self, part: Part) -> Result<Vec<u8>> {
+        match part {
+            Part::Stored(id) => self.store.chunk(id).map_err(|err| {
+                tracing::warn!(%err, "a stored chunk can't be read"); // it gets marked, so it can be sent again
+                Error::Missing
+            }),
+            Part::New(i) => {
+                let place = &self.new[i];
+                Ok(self.store.cipher.open(&place.name, &self.store.sealed(place)?, place.size)?)
+            }
+        }
+    }
+
+    /// Records the new chunks and, if there is one, the content they are for.
+    fn commit(mut self, content: Option<(&str, u64, &[Part])>) -> Result<()> {
+        if !self.new.is_empty() {
+            self.pack.sync()?;
+        }
+        let used = self.store.index().commit(&self.new, content)?;
+        if used {
+            let empty = Pack { file: None, path: PathBuf::new(), name: String::new(), size: 0 };
+            let pack = std::mem::replace(&mut self.pack, empty);
+            self.store.keep(pack);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Intake {
+    fn drop(&mut self) {
+        let mut index = self.store.index();
+        for (part, _) in self.seen.values() {
+            if let Part::Stored(id) = part {
+                index.unpin(*id);
+            }
+        }
+    }
+}
+
+/// A content being received whole. Dropping it leaves no trace.
+pub struct Upload {
     sha: String,
     hash: Sha256,
     size: u64,
-    /// What hasn't been cut into chunks yet.
-    waiting: Vec<u8>,
-    pack: Pack,
+    cutting: Cutting,
     parts: Vec<Part>,
-    new: Vec<Place>,
-    /// Where in `new` each chunk is, because a content may repeat itself.
-    seen: HashMap<Name, usize>,
+    intake: Intake,
 }
 
 impl Upload {
     pub fn write(&mut self, data: &[u8]) -> Result<()> {
         self.hash.update(data);
         self.size += data.len() as u64;
-        self.waiting.extend_from_slice(data);
-        if self.waiting.len() >= 2 * MAX_CHUNK {
-            self.cut(MAX_CHUNK)?;
-        }
-        Ok(())
-    }
-
-    /// Stores chunks while there are at least `enough` bytes: with fewer than the largest
-    /// chunk, where to cut could depend on what hasn't arrived yet.
-    fn cut(&mut self, enough: usize) -> Result<()> {
-        let data = std::mem::take(&mut self.waiting);
-        let mut rest = &data[..];
-        while rest.len() >= enough.max(1) {
-            let seed = self.store.cipher.seed;
-            let first = FastCDC::with_level_and_seed(rest, MIN_CHUNK, AVG_CHUNK, MAX_CHUNK, Normalization::Level1, seed).next();
-            let (chunk, after) = rest.split_at(first.map_or(rest.len(), |c| c.length));
-            self.add(chunk)?;
-            rest = after;
-        }
-        self.waiting.extend_from_slice(rest);
-        Ok(())
-    }
-
-    fn add(&mut self, chunk: &[u8]) -> Result<()> {
-        let name = self.store.cipher.name(chunk);
-        if let Some(i) = self.seen.get(&name) {
-            self.parts.push(Part::New(*i));
-            return Ok(());
-        }
-        let stored = self.store.index().reuse(&name)?;
-        if let Some(id) = stored {
-            self.parts.push(Part::Stored(id));
-            return Ok(());
-        }
-        let sealed = self.store.cipher.seal(&name, chunk)?;
-        let start = self.pack.add(&sealed)?;
-        self.seen.insert(name, self.new.len());
-        self.parts.push(Part::New(self.new.len()));
-        self.new.push(Place { name, pack: self.pack.name.clone(), start, stored: sealed.len(), size: chunk.len() });
-        Ok(())
+        let (parts, intake) = (&mut self.parts, &mut self.intake);
+        self.cutting.push(data, |chunk| store(parts, intake, chunk))
     }
 
     /// Publishes the content, only if its hash is the declared one. Returns its size.
-    pub fn finish(mut self) -> Result<u64> {
-        if HEXLOWER.encode(&self.hash.finalize_reset()) != self.sha {
+    pub fn finish(self) -> Result<u64> {
+        let Upload { sha, hash, size, cutting, mut parts, mut intake } = self;
+        if HEXLOWER.encode(&hash.finalize()) != sha {
             return Err(Error::HashMismatch);
         }
-        self.cut(1)?;
-        if !self.new.is_empty() {
-            self.pack.sync()?;
-        }
-        let used = self.store.index().commit(&self.sha, self.size, &self.parts, &self.new)?;
-        if used {
-            let empty = Pack { file: None, path: PathBuf::new(), name: String::new(), size: 0 };
-            let pack = std::mem::replace(&mut self.pack, empty);
-            self.store.keep(pack);
-        }
-        Ok(self.size)
+        cutting.finish(|chunk| store(&mut parts, &mut intake, chunk))?;
+        intake.commit(Some((&sha, size, &parts)))?;
+        Ok(size)
     }
 }
 
-impl Drop for Upload {
-    fn drop(&mut self) {
-        let mut index = self.store.index();
-        for part in &self.parts {
-            if let Part::Stored(id) = part {
-                index.unpin(*id);
+fn store(parts: &mut Vec<Part>, intake: &mut Intake, chunk: &[u8]) -> Result<()> {
+    let name = intake.store.cipher.name(chunk);
+    parts.push(intake.add(name, chunk, false)?);
+    Ok(())
+}
+
+/// A content being received in chunks, of which only those that weren't stored arrive.
+/// Dropping it leaves no trace.
+pub struct Assembly {
+    sha: String,
+    order: Vec<Name>,
+    /// How many of them went through the hash already.
+    hashed: usize,
+    hash: Sha256,
+    coming: VecDeque<Name>,
+    opaque: bool,
+    intake: Intake,
+}
+
+impl Assembly {
+    /// How many chunks are still on their way.
+    pub fn left(&self) -> usize {
+        self.coming.len()
+    }
+
+    /// Takes in the next chunk of those on their way.
+    pub fn add(&mut self, chunk: &[u8]) -> Result<()> {
+        let name = self.coming.pop_front().ok_or(Error::HashMismatch)?;
+        if !self.opaque && self.intake.store.cipher.name(chunk) != name {
+            return Err(Error::HashMismatch);
+        }
+        self.intake.add(name, chunk, self.opaque)?;
+        // A new content gets checked as it arrives. If it has something that was already
+        // here, reading that back waits until the end: it may take a while, and whoever is
+        // sending would believe that nobody is receiving.
+        while !self.opaque && self.order.get(self.hashed) == Some(&name) {
+            self.hash.update(chunk);
+            self.hashed += 1;
+        }
+        Ok(())
+    }
+
+    /// Publishes the content, only if its hash is the declared one, unless it's opaque.
+    /// Returns its size.
+    pub fn finish(mut self) -> Result<u64> {
+        let (mut parts, mut size) = (Vec::with_capacity(self.order.len()), 0);
+        for name in &self.order {
+            let (part, length) = self.intake.known(name)?.ok_or(Error::Missing)?;
+            parts.push(part);
+            size += length;
+        }
+        if !self.opaque {
+            let mut whole = true;
+            for part in &parts[self.hashed..] {
+                match self.intake.read(*part) {
+                    Ok(chunk) => self.hash.update(chunk),
+                    // It goes on: that way, all the damage is found at once.
+                    Err(Error::Missing) => whole = false,
+                    Err(e) => return Err(e),
+                }
+            }
+            if !whole {
+                self.salvage()?;
+                return Err(Error::Missing);
+            }
+            if HEXLOWER.encode(&self.hash.finalize()) != self.sha {
+                return Err(Error::HashMismatch);
             }
         }
+        self.intake.commit(Some((&self.sha, size, &parts)))?;
+        Ok(size)
+    }
+
+    /// Keeps what did arrive, so that another attempt doesn't have to send it again. If
+    /// there is none, the next cleanup removes it.
+    pub fn salvage(self) -> Result<()> {
+        if self.intake.new.is_empty() { Ok(()) } else { self.intake.commit(None) }
     }
 }
 
@@ -458,10 +589,47 @@ enum Source {
 
 struct Chunks {
     store: Arc<Store>,
+    /// They are pinned.
     chunks: Vec<i64>,
     next: usize,
     data: Vec<u8>,
     at: usize,
+    /// Each chunk goes with its size in front.
+    framed: bool,
+}
+
+impl Chunks {
+    fn new(store: &Arc<Store>, chunks: Vec<i64>) -> Self {
+        Self { store: store.clone(), chunks, next: 0, data: Vec::new(), at: 0, framed: false }
+    }
+}
+
+impl Content {
+    /// The chunks of the content, in order. `None` if it isn't cut, because an older
+    /// version stored it.
+    pub fn names(&self) -> Result<Option<Vec<Name>>> {
+        let Source::Chunks(chunks) = &self.from else { return Ok(None) };
+        let index = chunks.store.index();
+        Ok(Some(chunks.chunks.iter().map(|id| index.name(*id)).collect::<Result<_>>()?))
+    }
+
+    /// Turns it into `head` followed by its chunks, each one only once and with its size in
+    /// front, or by nothing if `chunks` is false.
+    pub fn framed(mut self, head: Vec<u8>, chunks: bool) -> Content {
+        if let Source::Chunks(c) = &mut self.from {
+            let (mut seen, mut index) = (HashSet::new(), c.store.index());
+            c.chunks.retain(|id| {
+                let keep = chunks && seen.insert(*id);
+                if !keep {
+                    index.unpin(*id);
+                }
+                keep
+            });
+            drop(index);
+            (c.data, c.framed) = (head, true);
+        }
+        self
+    }
 }
 
 impl Read for Content {
@@ -472,7 +640,8 @@ impl Read for Content {
         };
         while chunks.at == chunks.data.len() {
             let Some(id) = chunks.chunks.get(chunks.next) else { return Ok(0) };
-            chunks.data = chunks.store.chunk(*id).map_err(io::Error::other)?;
+            let chunk = chunks.store.chunk(*id).map_err(io::Error::other)?;
+            chunks.data = if chunks.framed { [&(chunk.len() as u32).to_le_bytes()[..], &chunk].concat() } else { chunk };
             chunks.next += 1;
             chunks.at = 0;
         }

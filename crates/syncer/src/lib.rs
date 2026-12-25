@@ -5,6 +5,7 @@ mod decide;
 mod fault;
 mod files;
 mod os;
+mod parts;
 mod remote;
 mod root;
 mod run;
@@ -14,6 +15,7 @@ mod status;
 mod sync;
 #[cfg(test)]
 mod tests;
+mod view;
 #[cfg_attr(not(windows), path = "watch_other.rs")]
 mod watch;
 
@@ -24,6 +26,7 @@ use std::time::Duration;
 use anyhow::anyhow;
 use rustbox_api::valid_client_name;
 use rustbox_link::Client;
+use rustbox_vault::{Key, Vault};
 use serde::Serialize;
 use time::OffsetDateTime;
 use tokio::sync::oneshot;
@@ -33,10 +36,11 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use crate::core::Core;
 use crate::fault::Fault;
 use crate::files::{Folder, STATE_FILE};
-use crate::remote::{Remote, STALL_TIMEOUT};
+use crate::remote::Remote;
 use crate::state::State;
 use crate::status::Shared;
 use crate::sync::Cycle;
+pub use crate::view::{OFFLINE, View};
 
 /// The client options.
 pub struct Config {
@@ -46,6 +50,10 @@ pub struct Config {
     pub token: String,
     /// Name of this device.
     pub name: String,
+    /// The key of the files, if they are encrypted end to end.
+    pub vault: Option<Key>,
+    /// The server is this same computer.
+    pub nearby: bool,
     /// Avoids creating the folder if it's missing: one that was already synced and isn't
     /// there may be an unplugged disk.
     pub must_exist: bool,
@@ -63,7 +71,7 @@ impl Config {
     /// The usual options.
     pub fn new(dir: PathBuf, client: Client, token: String, name: String) -> Config {
         let (poll, rescan, quiet) = (Duration::from_secs(2), Duration::from_secs(30), Duration::from_millis(500));
-        Config { dir, client, token, name, must_exist: false, poll, rescan, quiet, trash_days: 0 }
+        Config { dir, client, token, name, vault: None, nearby: false, must_exist: false, poll, rescan, quiet, trash_days: 0 }
     }
 }
 
@@ -165,14 +173,15 @@ impl Syncer {
     }
 
     fn open_now(cfg: Config) -> Result<Syncer, Fault> {
-        let Config { dir, client, token, name, must_exist, poll, rescan, quiet, trash_days } = cfg;
+        let Config { dir, client, token, name, vault, nearby, must_exist, poll, rescan, quiet, trash_days } = cfg;
         let (folder, gone) = Folder::open(&dir, name, must_exist)?;
         let folder = Arc::new(folder);
         let state = State::open(&dir.join(STATE_FILE))?;
         folder.clean_temp();
         let shared = Arc::new(Shared::default());
         let core = Arc::new(Mutex::new(Core::new(state, folder.clone(), quiet, shared.clone())));
-        Ok(Syncer { dir, poll, rescan, trash_days, core, folder, remote: Remote { client, token, stall: STALL_TIMEOUT }, shared, gone })
+        let remote = Remote::new(client, token, vault.map(|key| Arc::new(Vault::new(key))), nearby);
+        Ok(Syncer { dir, poll, rescan, trash_days, core, folder, remote, shared, gone })
     }
 
     pub fn handle(&self) -> Handle {
