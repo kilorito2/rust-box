@@ -216,7 +216,9 @@ impl Dialer {
         let open = async {
             let tcp = connect(host).await?;
             tcp.set_nodelay(true)?;
-            let keepalive = TcpKeepalive::new().with_time(Duration::from_secs(30)).with_interval(Duration::from_secs(15));
+            // If the other computer loses power, nobody says the connection is over: this
+            // notices in 25 s. The system answers it, so a busy server isn't cut off.
+            let keepalive = TcpKeepalive::new().with_time(Duration::from_secs(10)).with_interval(Duration::from_secs(5)).with_retries(3);
             SockRef::from(&tcp).set_tcp_keepalive(&keepalive)?;
             let Some(tls) = &self.tls else { return Ok(Stream(Box::new(tcp))) };
             let name = ServerName::try_from("rustbox.internal").map_err(io::Error::other)?;
