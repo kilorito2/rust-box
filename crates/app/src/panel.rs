@@ -65,11 +65,11 @@ const POSTS: [&str; 16] = [
 
 /// The files of the page: address, type and content.
 const WEB: [(&str, &str, &[u8]); 5] = [
-    ("/", "text/html; charset=utf-8", include_bytes!("../../../internal/app/web/index.html")),
-    ("/app.js", "text/javascript; charset=utf-8", include_bytes!("../../../internal/app/web/app.js")),
-    ("/theme.js", "text/javascript; charset=utf-8", include_bytes!("../../../internal/app/web/theme.js")),
-    ("/style.css", "text/css; charset=utf-8", include_bytes!("../../../internal/app/web/style.css")),
-    ("/icon.svg", "image/svg+xml", include_bytes!("../../../internal/app/web/icon.svg")),
+    ("/", "text/html; charset=utf-8", include_bytes!("../web/index.html")),
+    ("/app.js", "text/javascript; charset=utf-8", include_bytes!("../web/app.js")),
+    ("/theme.js", "text/javascript; charset=utf-8", include_bytes!("../web/theme.js")),
+    ("/style.css", "text/css; charset=utf-8", include_bytes!("../web/style.css")),
+    ("/icon.svg", "image/svg+xml", include_bytes!("../web/icon.svg")),
 ];
 
 /// The local page. It only listens on this device, and it also requires a key: other

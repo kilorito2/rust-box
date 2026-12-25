@@ -58,6 +58,7 @@ The simplest and safest way is a VPN such as [Tailscale](https://tailscale.com) 
 - Only Windows has a program with a window. Linux has a command line server and client, and there is nothing for macOS yet.
 - It doesn't update itself: to update, open the new `.exe`.
 - A changed file is copied again in full.
+- A change is noticed by the file's size and date. If a program replaces a file with another of exactly the same size and date, it goes unnoticed.
 - Links, permissions and temporary files (`*.tmp`, `*.part`, `~$*` and similar) aren't synced.
 - Every linked device sees every file: it's for one person or a family, not for giving out different permissions.
 - The main copy isn't encrypted on the disk. If you worry about theft, use BitLocker.

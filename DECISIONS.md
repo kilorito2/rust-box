@@ -40,11 +40,11 @@ All dated 2026-12-24 or 2026-12-25. Status: accepted, except those marked *super
 
 ## Process
 
-**16. Checks.** Syncing tests written before the code, `go vet`, `staticcheck` and `govulncheck`.
+**16. Checks.** Syncing tests written before the code, `cargo clippy` with warnings as errors, and `cargo audit`.
 
-**17. The race detector runs on GitHub Actions.** `go test -race` needs a C compiler, which the development machine doesn't have.
+*(Superseded by 42.)* **17. The race detector runs on GitHub Actions.** It was a tool of the Go version; in Rust the compiler rejects data races.
 
-**18. Tests inside `sandbox`.** `t.TempDir()` is avoided because it writes to the Windows temporary folder.
+**18. Tests inside `sandbox`.** The usual temporary folder is avoided because it is outside the project.
 
 ## A program for people
 
@@ -72,7 +72,7 @@ All dated 2026-12-24 or 2026-12-25. Status: accepted, except those marked *super
 
 **30. No automatic updates.** Downloading and running code by itself is only reasonable with a digital signature. It waits until there is a certificate.
 
-**31. Three direct dependencies besides `golang.org/x/sys`:** SQLite in pure Go (it needs no C), fsnotify and the tray icon. `go-winres` is only used when building.
+*(Superseded by 43.)* **31. Few dependencies.** The Go version had SQLite, a folder watcher and the tray icon.
 
 **32. The firewall is fixed from the panel.** If someone chooses "Cancel" when Windows asks about the network, a blocking rule is left behind and Windows never asks again. The program detects it by reading the rules and offers a button, which opens the program itself as administrator only to change its own rule. Nothing is touched without that click.
 
@@ -90,7 +90,7 @@ All dated 2026-12-24 or 2026-12-25. Status: accepted, except those marked *super
 
 **39. Uninstalling moves the running program to the temporary folder.** Windows can't delete a program while it runs. It used to leave a hidden command waiting to delete it, which is exactly what malware does and what antivirus engines look for. What's left behind is deleted by the next installation.
 
-**40. Windows builds keep their debug symbols.** They add a few megabytes, and in exchange the program is less opaque to antivirus engines and crash reports are readable.
+*(Superseded by 42.)* **40. Windows builds keep their debug symbols.** That was for the Go version. In Rust the symbols go in a separate file, which isn't published, and the program takes half the space.
 
 **41. The setup window is drawn by the program.** It uses Windows' own controls underneath, so the keyboard and screen readers work, and only paints them. The alternatives were an installer tool, which is one more dependency, or opening the installer in the browser, which looks odd before anything is installed. With high contrast turned on it falls back to Windows' message boxes.
 
@@ -99,3 +99,5 @@ All dated 2026-12-24 or 2026-12-25. Status: accepted, except those marked *super
 **43. One crate per part, tokio only for the network.** Files and SQLite block, so they run on separate threads. No web framework: there are a dozen routes on each side, and `hyper` with a `match` covers them. TLS comes from `rustls`, with no system libraries.
 
 **44. The C runtime goes inside the `.exe`.** Without that, a fresh Windows could ask for a Visual C++ package. The Linux programs use musl for the same reason.
+
+**44. The other computer has 25 seconds to give signs of life.** If it loses power in the middle of a transfer, nobody says the connection is over. The system itself answers the check, so a busy or slow computer isn't cut off.
