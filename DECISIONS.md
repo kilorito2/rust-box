@@ -93,3 +93,9 @@ All dated 2026-12-24 or 2026-12-25. Status: accepted, except those marked *super
 **40. Windows builds keep their debug symbols.** They add a few megabytes, and in exchange the program is less opaque to antivirus engines and crash reports are readable.
 
 **41. The setup window is drawn by the program.** It uses Windows' own controls underneath, so the keyboard and screen readers work, and only paints them. The alternatives were an installer tool, which is one more dependency, or opening the installer in the browser, which looks odd before anything is installed. With high contrast turned on it falls back to Windows' message boxes.
+
+**42. Rewritten in Rust.** The first version was in Go and worked, but a program called Rust Box written in Go surprised everybody. The rewrite keeps the protocol, the files on disk and the behavior, so both versions work with each other and one can take over the other's folder. It had to pass the same tests before replacing it.
+
+**43. One crate per part, tokio only for the network.** Files and SQLite block, so they run on separate threads. No web framework: there are a dozen routes on each side, and `hyper` with a `match` covers them. TLS comes from `rustls`, with no system libraries.
+
+**44. The C runtime goes inside the `.exe`.** Without that, a fresh Windows could ask for a Visual C++ package. The Linux programs use musl for the same reason.

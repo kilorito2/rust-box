@@ -86,27 +86,27 @@ Releases are **not signed yet**. The plan is to apply for free code signing for 
 
 ## Development
 
-Despite the name, it's written in Go, with plain HTML, CSS and JavaScript for the panel. You need [Go](https://go.dev/dl/) 1.27 and PowerShell 7.
+It's written in Rust, with plain HTML, CSS and JavaScript for the panel. You need [Rust](https://rustup.rs) (stable, with the Visual Studio C++ build tools on Windows) and PowerShell 7.
 
 | | |
 |---|---|
 | `./demo.ps1` | two simulated devices in `sandbox/demo`, with their panels at <http://127.0.0.1:8080> and `:8081` |
-| `go test ./...` | tests; they only write inside `sandbox` |
+| `cargo test --workspace` | tests; they only write inside `sandbox` |
 | `./scripts/e2e.ps1` | end to end with the real program |
-| `go run ./tools/stress` | thousands of files, random changes and sudden kills (first run `go build -o bin/ ./cmd/rust-box`) |
-| `./scripts/build.ps1 -Version 0.9.0` | builds `dist/` for a release |
+| `cargo run -p rustbox-stress` | thousands of files, random changes and sudden kills (first run `cargo build --release -p rust-box`) |
+| `./scripts/build.ps1` | builds `dist/` for this system, as in a release |
 
-To release, push a tag like `v0.9.0`: GitHub Actions tests, builds and leaves a draft with the text from `.github/NOTES.md`. `0.x` versions are marked as pre-releases.
+To release, set the version in `Cargo.toml` and push a tag like `v0.9.0`: GitHub Actions tests, builds and leaves a draft with the text from `.github/NOTES.md`. `0.x` versions are marked as pre-releases.
 
 ```
-cmd/rust-box      the program people use
-cmd/server        server without a window     cmd/client  client without a window
-internal/app      configuration, life cycle and panel (web/ is the interface)
-internal/syncer   syncing one folder; decide.go holds the rules
-internal/host     complete server: identity, port and cleanup
-internal/server   HTTP API      internal/meta  database      internal/storage  content
-internal/link     encrypted connection and linking     internal/api  contract between both ends
-internal/desktop  Windows: tray, installer and its window, dialogs     internal/logo  the logo
+crates/rust-box    the program people use
+crates/server-cli  server without a window     crates/client-cli  client without a window
+crates/app         configuration, life cycle and panel (web/ is the interface)
+crates/syncer      syncing one folder; decide.rs holds the rules
+crates/host        complete server: identity, port and cleanup
+crates/server      HTTP API      crates/meta  database      crates/storage  content
+crates/link        encrypted connection and linking     crates/api  contract between both ends
+crates/desktop     Windows: tray, installer and its window, dialogs     crates/logo  the logo
 ```
 
 Without a window, for example on a Linux server:
@@ -118,7 +118,7 @@ Without a window, for example on a Linux server:
 
 ### Server API
 
-It runs over TLS 1.3 and requires `Authorization: Bearer <device key>`, except for linking. Errors always have the form `{"error": {"code", "message"}}`. The contract is in `internal/api/api.go`, and the reasons behind each choice are in [DECISIONS.md](DECISIONS.md).
+It runs over TLS 1.3 and requires `Authorization: Bearer <device key>`, except for linking. Errors always have the form `{"error": {"code", "message"}}`. The contract is in `crates/api/src/lib.rs`, and the reasons behind each choice are in [DECISIONS.md](DECISIONS.md).
 
 ## License
 
