@@ -10,7 +10,7 @@ use bytes::Bytes;
 use hyper::StatusCode;
 use hyper::header::{ALLOW, CONTENT_DISPOSITION, CONTENT_SECURITY_POLICY, HeaderValue, REFERRER_POLICY};
 use hyper::http::request::Parts;
-use rustbox_api::{Entry, attachment, validate_path};
+use rustbox_api::{Entry, attachment, numbered, tidy, validate_path};
 use rustbox_meta::Write;
 use serde::Serialize;
 use serde_json::json;
@@ -240,56 +240,5 @@ impl Guest {
 
     fn outside<'a>(&self, path: &'a str) -> Option<&'a str> {
         if self.path.is_empty() { Some(path) } else { path.get(self.path.len() + 1..) }
-    }
-}
-
-/// Phones allow names that Windows doesn't, and none of them should be a reason to lose
-/// a photo.
-fn tidy(name: &str) -> String {
-    let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
-    let clean: String = name.chars().map(|c| if c.is_control() || "<>:\"|?*".contains(c) { '_' } else { c }).collect();
-    let clean = clean.trim().trim_end_matches(['.', ' ']);
-    if validate_path(clean).is_ok() {
-        return clean.to_owned();
-    }
-    let other = format!("file_{clean}");
-    if !clean.is_empty() && validate_path(&other).is_ok() { other } else { "file".into() }
-}
-
-/// `photo.jpg` → `photo (2).jpg`.
-fn numbered(path: &str, n: usize) -> String {
-    let start = path.rfind('/').map_or(0, |i| i + 1);
-    match path[start..].rfind('.').filter(|dot| *dot > 0) {
-        Some(dot) => format!("{} ({n}){}", &path[..start + dot], &path[start + dot..]),
-        None => format!("{path} ({n})"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn names_from_a_phone() {
-        for (name, want) in [
-            ("IMG_1.HEIC", "IMG_1.HEIC"),
-            ("a: b?.jpg", "a_ b_.jpg"),
-            ("../../x.txt", "x.txt"),
-            ("C:\\y\\x.txt", "x.txt"),
-            ("", "file"),
-            ("..", "file"),
-            ("CON", "file_CON"),
-            ("dots. ", "dots"),
-            ("a\0b", "a_b"),
-        ] {
-            assert_eq!(tidy(name), want, "{name:?}");
-        }
-    }
-
-    #[test]
-    fn free_names() {
-        for (path, want) in [("a.b/photo.jpg", "a.b/photo (2).jpg"), ("a.b/photo", "a.b/photo (2)"), (".hidden", ".hidden (2)"), ("x.tar.gz", "x.tar (2).gz")] {
-            assert_eq!(numbered(path, 2), want);
-        }
     }
 }

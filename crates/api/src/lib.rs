@@ -5,7 +5,7 @@ pub mod parts;
 mod path;
 
 pub use invite::{BadInvite, Fingerprint, Invite, valid_host};
-pub use path::{BadPath, META_DIR, key, valid_client_name, valid_sha256, validate_path};
+pub use path::{BadPath, META_DIR, key, numbered, tidy, valid_client_name, valid_sha256, validate_path};
 
 use std::fmt::Write;
 

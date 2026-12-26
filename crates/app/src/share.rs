@@ -55,8 +55,7 @@ impl Core {
         let mut places = Vec::new();
         for host in hosts {
             let url = format!("https://{host}{}{secret}", rustbox_host::GUEST_PREFIX);
-            let (size, drawing) = draw(&url)?;
-            places.push(json!({ "host": host, "url": url, "qr": { "size": size, "path": drawing } }));
+            places.push(json!({ "host": host, "url": url, "qr": qr(&url)? }));
         }
         Ok(json!({ "id": guest.id, "places": places }))
     }
@@ -66,6 +65,12 @@ impl Core {
         host.server.unshare(u64::try_from(id).unwrap_or(0));
         Ok(())
     }
+}
+
+/// A QR code as the panel draws it.
+pub fn qr(text: &str) -> anyhow::Result<Value> {
+    let (size, path) = draw(text)?;
+    Ok(json!({ "size": size, "path": path }))
 }
 
 /// The side of a code and its dark squares, as the outline of an SVG drawing.

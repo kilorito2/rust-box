@@ -376,7 +376,10 @@ impl Panel {
                 }
                 return Ok(json!({ "freedBytes": core.empty_trash(i.path).await? }));
             }
-            "/api/invite" => return Ok(json!({ "code": core.invite().await?, "minutes": rustbox_host::INVITE_TTL.as_secs() / 60 })),
+            "/api/invite" => {
+                let code = core.invite().await?;
+                return Ok(json!({ "qr": crate::share::qr(&code)?, "code": code, "minutes": rustbox_host::INVITE_TTL.as_secs() / 60 }));
+            }
             "/api/share" => {
                 let i = input?;
                 let takes = match i.what.as_str() {

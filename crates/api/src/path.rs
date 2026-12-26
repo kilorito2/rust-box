@@ -76,6 +76,28 @@ pub fn valid_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Phones allow names that Windows doesn't, and none of them should be a reason to lose
+/// a photo.
+pub fn tidy(name: &str) -> String {
+    let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let clean: String = name.chars().map(|c| if c.is_control() || "<>:\"|?*".contains(c) { '_' } else { c }).collect();
+    let clean = clean.trim().trim_end_matches(['.', ' ']);
+    if validate_path(clean).is_ok() {
+        return clean.to_owned();
+    }
+    let other = format!("file_{clean}");
+    if !clean.is_empty() && validate_path(&other).is_ok() { other } else { "file".into() }
+}
+
+/// `photo.jpg` → `photo (2).jpg`.
+pub fn numbered(path: &str, n: usize) -> String {
+    let start = path.rfind('/').map_or(0, |i| i + 1);
+    match path[start..].rfind('.').filter(|dot| *dot > 0) {
+        Some(dot) => format!("{} ({n}){}", &path[..start + dot], &path[start + dot..]),
+        None => format!("{path} ({n})"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,6 +160,30 @@ mod tests {
         }
         for s in ["", "../x", "a/b", " a", "a.", "a ", &"a".repeat(41)] {
             assert!(!valid_client_name(s), "should have rejected {s:?}");
+        }
+    }
+
+    #[test]
+    fn names_from_a_phone() {
+        for (name, want) in [
+            ("IMG_1.HEIC", "IMG_1.HEIC"),
+            ("a: b?.jpg", "a_ b_.jpg"),
+            ("../../x.txt", "x.txt"),
+            ("C:\\y\\x.txt", "x.txt"),
+            ("", "file"),
+            ("..", "file"),
+            ("CON", "file_CON"),
+            ("dots. ", "dots"),
+            ("a\0b", "a_b"),
+        ] {
+            assert_eq!(tidy(name), want, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn free_names() {
+        for (path, want) in [("a.b/photo.jpg", "a.b/photo (2).jpg"), ("a.b/photo", "a.b/photo (2)"), (".hidden", ".hidden (2)"), ("x.tar.gz", "x.tar (2).gz")] {
+            assert_eq!(numbered(path, 2), want);
         }
     }
 }

@@ -527,13 +527,15 @@ async function phoneBox(path, takes, minutes = 60) {
   await refresh();
 }
 
+const drawCode = (qr) => s("svg", { viewBox: `-4 -4 ${qr.size + 8} ${qr.size + 8}`, role: "img", "aria-label": "Code to scan with the phone", "shape-rendering": "crispEdges" }, s("path", { d: qr.path }));
+
 function showLink(link, path, takes, minutes) {
   const name = path ? base(path) : "all your files";
   const code = h("div", { class: "qr" });
   const address = h("textarea", { readOnly: true, "aria-label": "Address of the link" });
   const pick = (i) => {
     const { url, qr } = link.places[i];
-    code.replaceChildren(s("svg", { viewBox: `-4 -4 ${qr.size + 8} ${qr.size + 8}`, role: "img", "aria-label": "Code to scan with the phone", "shape-rendering": "crispEdges" }, s("path", { d: qr.path })));
+    code.replaceChildren(drawCode(qr));
     address.value = url;
   };
   pick(0);
@@ -683,10 +685,12 @@ async function trashView() {
 // --- Devices
 
 async function newCode() {
-  const { code, minutes } = await post("/api/invite");
+  const { code, qr, minutes } = await post("/api/invite");
   const box = h("textarea", { readOnly: true, value: code, "aria-label": "Link code" });
   dialog.replaceChildren(h("h2", {}, "Link another device"),
-    h("ol", {}, h("li", {}, "Install Rust Box on the other device and choose \"On another device I already have\"."), h("li", {}, state.vault ? "Paste this code. It carries the key of your files: send it through something private, like a password manager or an encrypted chat, not by email." : "Paste this code. You can send it to yourself by chat or email.")),
+    h("div", { class: "scan" }, h("div", { class: "qr" }, drawCode(qr)), h("div", {},
+      h("h3", {}, "A phone"), h("p", {}, "Install Rust Box for Android, choose \"Scan the code\" and point it here, with the phone on the same Wi-Fi as the computer that stores the files."),
+      h("h3", {}, "A computer"), h("p", {}, "Install Rust Box, choose \"On another device I already have\" and paste this code. ", state.vault ? "It carries the key of your files: send it through something private, like a password manager or an encrypted chat, not by email." : "You can send it to yourself by chat or email."))),
     h("div", { class: "code" }, box),
     h("p", { class: "hint" }, `It works for one device and expires in ${minutes === 60 ? "an hour" : minutes + " minutes"}. Don't share it with anyone else: it gives access to all your files${state.vault ? ", and the key in it doesn't expire" : ""}.`),
     h("div", { class: "actions" }, h("button", { type: "button", onclick: () => dialog.close() }, "Done"),

@@ -1,5 +1,6 @@
 //! What is stored where the files are encrypted end to end, for the interface. The server
-//! can't put these answers together, because it doesn't know what it has.
+//! can't put these answers together, because it doesn't know what it has. A phone also uses
+//! it with the other servers, which know more but answer the same questions.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -35,25 +36,24 @@ const LIMIT: usize = 2000;
 
 pub const OFFLINE: &str = "can't reach the device that stores the files: check that it's on and connected";
 
-/// Reads and manages files that are encrypted end to end.
+/// Reads and manages files without having them, encrypted end to end or not.
 #[derive(Clone)]
 pub struct View {
     pub(crate) remote: Remote,
-    vault: Arc<Vault>,
-    catalog: Arc<Mutex<Catalog>>,
+    pub(crate) catalog: Arc<Mutex<Catalog>>,
 }
 
 /// Every path of the server, to be able to search. It's asked for the first time it's
 /// needed; then, only what changed.
 #[derive(Default)]
-struct Catalog {
+pub(crate) struct Catalog {
     server: String,
     seq: i64,
-    entries: HashMap<String, Entry>,
+    pub(crate) entries: HashMap<String, Entry>,
 }
 
 /// The message is for people.
-fn explain(fault: Fault) -> anyhow::Error {
+pub(crate) fn explain(fault: Fault) -> anyhow::Error {
     match fault {
         Fault::Unreachable(err) => {
             tracing::debug!(err = format!("{err:#}"), "the server doesn't answer");
@@ -63,7 +63,7 @@ fn explain(fault: Fault) -> anyhow::Error {
     }
 }
 
-fn altered() -> Fault {
+pub(crate) fn altered() -> Fault {
     anyhow!("the server answered about something else").into()
 }
 
@@ -73,11 +73,19 @@ fn parent(path: &str) -> &str {
 
 impl View {
     pub fn new(client: Client, token: String, vault: Key) -> View {
-        let vault = Arc::new(Vault::new(vault));
-        View { remote: Remote::new(client, token, Some(vault.clone()), false), vault, catalog: Arc::default() }
+        View { remote: Remote::new(client, token, Some(Arc::new(Vault::new(vault))), false), catalog: Arc::default() }
     }
 
-    async fn ask<T: DeserializeOwned>(&self, method: Method, route: &str, params: &[(&str, &str)], data: Vec<u8>) -> Result<T, Fault> {
+    /// The same for a server that can read the files.
+    pub fn plain(client: Client, token: String) -> View {
+        View { remote: Remote::new(client, token, None, false), catalog: Arc::default() }
+    }
+
+    fn vault(&self) -> anyhow::Result<Arc<Vault>> {
+        self.remote.vault.clone().ok_or_else(|| anyhow!("these files aren't encrypted end to end"))
+    }
+
+    pub(crate) async fn ask<T: DeserializeOwned>(&self, method: Method, route: &str, params: &[(&str, &str)], data: Vec<u8>) -> Result<T, Fault> {
         let ask = async { crate::remote::decode(self.remote.send(method, route, params, HeaderMap::new(), body(data)).await?, self.remote.stall).await };
         timeout(JSON_TIMEOUT, ask).await.unwrap_or_else(|_| Err(too_slow()))
     }
@@ -108,7 +116,7 @@ impl View {
         let at = if folder.is_empty() { String::new() } else { self.remote.at(folder)? };
         let mut list = self.entries(route::FILES, &[("folder", &at)]).await?;
         let within = key(folder);
-        if list.more {
+        if list.more && self.remote.vault.is_some() {
             // The server chose which ones fit without knowing their names.
             return self.pick(|k| parent(k) == within).await;
         }
@@ -121,6 +129,9 @@ impl View {
 
     /// The files and folders that have `text` in their path.
     pub async fn search(&self, text: &str) -> anyhow::Result<FileList> {
+        if self.remote.vault.is_none() {
+            return self.entries(route::FILES, &[("q", text)]).await.map_err(explain);
+        }
         let text = key(text);
         self.pick(|k| k.contains(&text)).await.map_err(explain)
     }
@@ -136,7 +147,7 @@ impl View {
         Ok(FileList { files, more })
     }
 
-    async fn update(&self, catalog: &mut Catalog) -> Result<(), Fault> {
+    pub(crate) async fn update(&self, catalog: &mut Catalog) -> Result<(), Fault> {
         loop {
             let page: Changes = self.remote.changes(catalog.seq).await?;
             if page.server_id != catalog.server || page.latest_seq < catalog.seq {
@@ -170,7 +181,7 @@ impl View {
         self.versions_now(path).await.map_err(explain)
     }
 
-    async fn versions_now(&self, path: &str) -> Result<FileList, Fault> {
+    pub(crate) async fn versions_now(&self, path: &str) -> Result<FileList, Fault> {
         let list = self.entries(route::VERSIONS, &[("path", &self.remote.at(path)?)]).await?;
         if list.files.iter().any(|e| key(&e.path) != key(path)) {
             return Err(altered());
@@ -199,7 +210,12 @@ impl View {
             Err(e) if e.has_code(code::FOLDER_MISSING) => {}
             result => return result,
         }
-        let path = &file.found.path;
+        self.make_parents(&file.found.path).await?;
+        self.remote.put(base, file).await
+    }
+
+    /// Creates the folders that `path` is in, if they aren't there.
+    pub(crate) async fn make_parents(&self, path: &str) -> Result<(), Fault> {
         let mut catalog = self.catalog.lock().await;
         self.update(&mut catalog).await?;
         for (i, _) in path.match_indices('/') {
@@ -212,8 +228,7 @@ impl View {
             let found = Found { path: folder.to_owned(), is_dir: true, ..Found::default() };
             self.remote.put(base, &Cached { found, hash: DIR_HASH.into(), cuts: None }).await?;
         }
-        drop(catalog);
-        self.remote.put(base, file).await
+        Ok(())
     }
 
     /// A page of what isn't as it was at some moment. `params` are those of
@@ -331,7 +346,7 @@ impl View {
     /// Generates a code to link another device, with the key of the files in it.
     pub async fn invite(&self, hosts: &[String], fingerprint: &str) -> anyhow::Result<String> {
         let fingerprint: Fingerprint = HEXLOWER.decode(fingerprint.as_bytes())?.try_into().map_err(|_| anyhow!("the server's fingerprint is damaged"))?;
-        let invite = Invite::new(&fingerprint, hosts).with_vault(*self.vault.key().bytes());
+        let invite = Invite::new(&fingerprint, hosts).with_vault(*self.vault()?.key().bytes());
         let ask = serde_json::to_vec(&InviteRequest { secret: invite.secret_text() })?;
         self.ask::<Value>(Method::POST, route::INVITES, &[], ask).await.map_err(explain)?;
         Ok(invite.to_string())
@@ -354,7 +369,8 @@ impl View {
         if (version > 0 && base.version != version) || text(&res, header::PARTS) != "list" {
             return Err(altered());
         }
-        let size = self.vault.open(&at, base.version, text(&res, header::SEALED))?.size.unsigned_abs();
+        let vault = self.vault()?;
+        let size = vault.open(&at, base.version, text(&res, header::SEALED))?.size.unsigned_abs();
         let (names, _) = read_names(&mut res.into_body(), self.remote.stall).await?;
         if names.is_empty() != (size == 0) {
             return Err(altered());
@@ -362,7 +378,7 @@ impl View {
         let (queue, chunks) = mpsc::channel(QUEUE);
         let (view, path) = (self.clone(), path.to_owned());
         tokio::spawn(async move {
-            if let Err(err) = view.deliver(&names, size, &base.hash, &queue).await {
+            if let Err(err) = view.deliver(&vault, &names, size, &base.hash, &queue).await {
                 tracing::warn!(path, %err, "the download was cut");
             }
         });
@@ -371,7 +387,7 @@ impl View {
 
     /// Hands over a content in order. The last piece waits until everything is known to be
     /// right: without it, nobody takes the file for a complete one.
-    async fn deliver(&self, names: &[Name], size: u64, hash: &str, queue: &mpsc::Sender<Option<Bytes>>) -> Result<(), Fault> {
+    async fn deliver(&self, vault: &Arc<Vault>, names: &[Name], size: u64, hash: &str, queue: &mpsc::Sender<Option<Bytes>>) -> Result<(), Fault> {
         let (mut sum, mut total, mut held) = (Sha256::new(), 0, None);
         for some in names.chunks(MAX_ASK) {
             let ask = body(some.as_flattened().to_vec());
@@ -384,7 +400,7 @@ impl View {
                     return Err(altered());
                 }
                 fill(&mut from, &mut data, length, self.remote.stall).await?;
-                let (vault, name, sealed) = (self.vault.clone(), *name, data.split_to(length));
+                let (vault, name, sealed) = (vault.clone(), *name, data.split_to(length));
                 let open = move || {
                     let chunk = vault.open_chunk(&name, &sealed)?;
                     sum.update(&chunk);

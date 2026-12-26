@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
@@ -78,11 +78,13 @@ pub struct Remote {
     pub cutter: Arc<Mutex<Option<Cutter>>>,
     /// Whether the server was asked in advance.
     asked: Arc<AtomicBool>,
+    /// Bytes of content sent and received, to show the progress.
+    pub moved: Arc<AtomicU64>,
 }
 
 impl Remote {
     pub fn new(client: Client, token: String, vault: Option<Arc<Vault>>, nearby: bool) -> Remote {
-        Remote { client, token, stall: STALL_TIMEOUT, vault, nearby, cutter: Arc::default(), asked: Arc::default() }
+        Remote { client, token, stall: STALL_TIMEOUT, vault, nearby, cutter: Arc::default(), asked: Arc::default(), moved: Arc::default() }
     }
 
     /// Sends a request and waits for the head of a successful response.
@@ -260,23 +262,23 @@ impl Remote {
         self.open(timeout(JSON_TIMEOUT, ask).await.unwrap_or_else(|_| Err(too_slow()))?)
     }
 
-    /// Sends a file. If it changed after the hash was computed, the server rejects the
-    /// content and the next cycle recomputes it.
-    pub async fn upload(&self, folder: Arc<Folder>, base: i64, f: &Cached, stop: &CancellationToken) -> Result<Entry, Fault> {
+    /// Sends the file `from` of a folder. If it changed after the hash was computed, the
+    /// server rejects the content and the next cycle recomputes it.
+    pub async fn upload(&self, folder: Arc<Folder>, from: &str, base: i64, f: &Cached, stop: &CancellationToken) -> Result<Entry, Fault> {
         if (self.vault.is_some() || (f.found.size > PARTS_ABOVE && !self.nearby))
             && let Some(cutter) = self.cutter().await?
         {
-            return self.upload_parts(folder, base, f, cutter, stop).await;
+            return self.upload_parts(folder, from, base, f, cutter, stop).await;
         }
         let left = f.found.size.unsigned_abs();
-        let path = f.found.path.clone();
+        let path = from.to_owned();
         let source = spawn_blocking(move || folder.root.open_file(&path).map(|file| Source { file, left, _folder: folder })).await.map_err(panicked)??;
         self.transmit(HEAD_TIMEOUT, base, f, &[], Some(left), source).await
     }
 
     /// Sends only the chunks that the server lacks.
-    async fn upload_parts(&self, folder: Arc<Folder>, base: i64, f: &Cached, cutter: Cutter, stop: &CancellationToken) -> Result<Entry, Fault> {
-        let (path, stop, hash, known) = (f.found.path.clone(), stop.clone(), f.hash.clone(), f.cuts.clone());
+    async fn upload_parts(&self, folder: Arc<Folder>, from: &str, base: i64, f: &Cached, cutter: Cutter, stop: &CancellationToken) -> Result<Entry, Fault> {
+        let (path, stop, hash, known) = (from.to_owned(), stop.clone(), f.hash.clone(), f.cuts.clone());
         let cut = move || match known {
             Some(cuts) => Cut::again(folder, &path, cuts, hash),
             None => Cut::new(folder, &path, cutter, &stop),
@@ -331,7 +333,7 @@ impl Remote {
         let params = [&[("path", at.as_str()), ("baseVersion", &base)], more].concat();
         let request = self.send_within(limit, Method::PUT, route::CONTENT, &params, headers, Outgoing { chunks, left: size }.boxed_unsync());
         tokio::pin!(request);
-        let sending = pump(feed, queue, self.stall);
+        let sending = pump(feed, queue, self.stall, &self.moved);
         // The server may answer before receiving everything, if it doesn't want it.
         let res = tokio::select! {
             biased;
@@ -416,7 +418,7 @@ impl Remote {
                 return Err(anyhow!("the server sent something that none of your devices wrote").into());
             }
             let writing = spawn_blocking(move || folder.stage(content, chunks));
-            let received = receive(res.into_body(), &queue, self.stall).await;
+            let received = receive(res.into_body(), &queue, self.stall, &self.moved).await;
             return finish(queue, received, writing).await;
         }
         let mut body = res.into_body();
@@ -427,12 +429,12 @@ impl Remote {
         let receiving = async {
             if parts == "all" {
                 let _ = queue.send(Some(rest)).await;
-                return receive(body, &queue, self.stall).await;
+                return receive(body, &queue, self.stall, &self.moved).await;
             }
             for some in missing.chunks(MAX_ASK) {
                 let ask = crate::remote::body(some.as_flattened().to_vec());
                 let res = self.send(Method::POST, route::CHUNKS, &[], HeaderMap::new(), ask).await?;
-                receive(res.into_body(), &queue, self.stall).await?;
+                receive(res.into_body(), &queue, self.stall, &self.moved).await?;
             }
             Ok(())
         };
@@ -538,8 +540,9 @@ async fn read(res: Response<Incoming>, max: usize, stall: Duration) -> Result<Ve
 }
 
 /// Passes a body on to whoever writes it. If that one gave up, it has its own reasons.
-async fn receive(mut body: Incoming, queue: &mpsc::Sender<Option<Bytes>>, stall: Duration) -> Result<(), Fault> {
+async fn receive(mut body: Incoming, queue: &mpsc::Sender<Option<Bytes>>, stall: Duration, moved: &AtomicU64) -> Result<(), Fault> {
     while let Some(piece) = next(&mut body, stall).await? {
+        moved.fetch_add(piece.len() as u64, Ordering::Relaxed);
         if queue.send(Some(piece)).await.is_err() {
             break;
         }
@@ -603,7 +606,7 @@ impl Feed for Source {
     }
 }
 
-async fn pump(mut feed: impl Feed, queue: mpsc::Sender<Option<Bytes>>, stall: Duration) -> Result<(), Fault> {
+async fn pump(mut feed: impl Feed, queue: mpsc::Sender<Option<Bytes>>, stall: Duration, moved: &AtomicU64) -> Result<(), Fault> {
     loop {
         let data;
         (feed, data) = spawn_blocking(move || {
@@ -619,8 +622,11 @@ async fn pump(mut feed: impl Feed, queue: mpsc::Sender<Option<Bytes>>, stall: Du
         // In small pieces, so that a slow connection doesn't look like a stalled one.
         while !data.is_empty() {
             let piece = data.split_to(data.len().min(CHUNK as usize));
+            let size = piece.len() as u64;
             match timeout(stall, queue.send(Some(piece))).await {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => {
+                    moved.fetch_add(size, Ordering::Relaxed);
+                }
                 Ok(Err(_)) => return Ok(()), // nobody is sending it anymore: the response tells why
                 Err(_) => return Err(Fault::Unreachable(anyhow!("the transfer stalled"))),
             }

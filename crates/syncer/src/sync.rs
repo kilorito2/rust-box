@@ -231,7 +231,7 @@ impl Cycle {
                 e => return e,
             }
         }
-        self.remote.upload(self.folder.clone(), base, local, &self.stop).await
+        self.remote.upload(self.folder.clone(), &local.found.path, base, local, &self.stop).await
     }
 
     /// Publishes and records the result of a transfer.
