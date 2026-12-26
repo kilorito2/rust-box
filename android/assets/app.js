@@ -603,7 +603,8 @@ async function settingsPage() {
         [app, tab, folder, list, kept] = [await call("app.start"), "files", "", null, new Map()];
         draw(true);
       }))),
-    h("p", { class: "pad soft small" }, `Rust Box ${app.version}`));
+    h("div", { class: "card" }, h("h2", {}, "New versions"), h("p", { class: "soft small" }, `You have ${app.version}. This app never looks for new versions on its own.`), h("p", {}),
+      button("See the versions on GitHub", () => call("app.versions"))));
 }
 function photosSheet(set) {
   show(h("h2", {}, "Which ones?"), h("p", { class: "soft" }, "The first copy can take a while if there are many. It goes on with the app closed."), h("div", { class: "body actions" },

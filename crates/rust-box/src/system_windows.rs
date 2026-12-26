@@ -71,6 +71,9 @@ pub fn install(args: &Args, home: &Path) -> anyhow::Result<bool> {
         return rustbox_desktop::allow_firewall(&current).map(|()| true);
     }
     let installer = Installer::new(VERSION)?;
+    if args.quiet {
+        return without_window(args, &installer, &current, home).map(|()| true);
+    }
     if args.uninstall {
         uninstall(current, home.to_owned());
         return Ok(true);
@@ -90,6 +93,26 @@ pub fn install(args: &Args, home: &Path) -> anyhow::Result<bool> {
         launch(&installer, &["-background"])?; // it was closed to update it: syncing goes on
     }
     Ok(installed || finished || answer != Answer::No)
+}
+
+/// For the tools that install programs, and for whoever looks after many computers.
+fn without_window(args: &Args, installer: &Installer, current: &Path, home: &Path) -> anyhow::Result<()> {
+    if args.uninstall {
+        close_running(home)?;
+        return installer.uninstall(current);
+    }
+    let (installed, same) = installer.compare(current)?;
+    if same {
+        return Ok(());
+    }
+    if installed {
+        close_running(home)?;
+    }
+    let result = installer.install(current, true, &|_| {});
+    if installed {
+        launch(installer, &["-background"])?; // it was closed to update it: syncing goes on
+    }
+    result
 }
 
 fn same_path(a: &Path, b: &Path) -> bool {

@@ -31,6 +31,7 @@ struct Args {
     portable: bool,
     uninstall: bool,
     update: bool,
+    quiet: bool,
     allow: bool,
     version: bool,
 }
@@ -47,6 +48,7 @@ fn main() -> ExitCode {
         .switch("portable", &mut args.portable, "run the program from where it is, without installing")
         .switch("uninstall", &mut args.uninstall, "remove the program from this device")
         .switch("update", &mut args.update, "replace the installed program with this one, without asking")
+        .switch("quiet", &mut args.quiet, "install, or uninstall with -uninstall, without showing anything")
         .switch("allow-network", &mut args.allow, "allow connections in Windows Firewall (as administrator)")
         .switch("version", &mut args.version, "show the version")
         .parse();
@@ -54,13 +56,16 @@ fn main() -> ExitCode {
         say(VERSION);
         return ExitCode::SUCCESS;
     }
+    let quiet = args.quiet;
     // The log already keeps the details of a panic, but nobody would see that it ended.
     let done = catch_unwind(AssertUnwindSafe(|| run(args))).unwrap_or_else(|panic| Err(anyhow!("something failed inside the program: {}", message(&*panic))));
     match done {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             let _ = writeln!(io::stderr(), "{e:#}");
-            system::tell(&e);
+            if !quiet {
+                system::tell(&e);
+            }
             ExitCode::FAILURE
         }
     }

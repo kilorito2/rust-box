@@ -410,6 +410,9 @@ public final class MainActivity extends Activity {
                 boolean light = ask.optBoolean("isLight");
                 App.MAIN.post(() -> bars(light));
                 return none;
+            case "versions":
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/kilorito2/rust-box/releases")));
+                return none;
             case "tick":
                 App.MAIN.post(() -> web.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS));
                 return none;

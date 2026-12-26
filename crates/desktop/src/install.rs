@@ -112,6 +112,7 @@ impl Installer<'_> {
             key.set_string("DisplayIcon", exe.display().to_string())?;
             key.set_string("InstallLocation", dir)?;
             key.set_string("UninstallString", format!("\"{}\" -uninstall", exe.display()))?;
+            key.set_string("QuietUninstallString", format!("\"{}\" -uninstall -quiet", exe.display()))?;
             key.set_u32("EstimatedSize", size)?;
             key.set_u32("NoModify", 1)?;
             key.set_u32("NoRepair", 1)

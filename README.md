@@ -33,7 +33,8 @@ Save a file on one computer and it shows up on the others. No account, no subscr
 <tr><td nowrap>🔒&nbsp; <b>Encrypts end to end</b></td><td>On a rented server, contents, names and dates are stored without the server being able to read them.</td></tr>
 <tr><td nowrap>⏪&nbsp; <b>Goes back in time</b></td><td>See the whole folder as it was on another day, and put it back that way on all your devices with one click. It can also be undone.</td></tr>
 <tr><td nowrap>🛑&nbsp; <b>Stops disasters</b></td><td>If a large part of your files is suddenly changed or deleted, by ransomware or by mistake, it asks you before touching the other devices.</td></tr>
-<tr><td nowrap>📱&nbsp; <b>Works with your phone</b></td><td>Scan a code to download files or send photos to your computer. There's nothing to install on the phone.</td></tr>
+<tr><td nowrap>📱&nbsp; <b>Works with your phone</b></td><td>An Android app with all your files, which also copies your photos to the computer by itself. On any other phone, scan a code and use the browser.</td></tr>
+<tr><td nowrap>🗂️&nbsp; <b>Fits on small disks</b></td><td>Choose which folders each computer keeps. The others don't notice, and you can bring them back whenever you want.</td></tr>
 <tr><td nowrap>🤝&nbsp; <b>Never picks a winner for you</b></td><td>If two people change the same file at once, both versions stay.</td></tr>
 <tr><td nowrap>🕓&nbsp; <b>Remembers</b></td><td>Deleted files and earlier versions can be restored from the panel.</td></tr>
 <tr><td nowrap>🔋&nbsp; <b>Survives power cuts</b></td><td>A file is never left half written. It was tested with sudden kills in the middle of hundreds of random changes.</td></tr>
@@ -99,7 +100,25 @@ In **Go back**, move the slider to any moment. The panel shows what would change
 
 It reaches as far as the time you chose to keep the earlier versions in Settings.
 
-## Open files on a phone
+## Choose what each computer keeps
+
+In **Settings**, **Choose folders**, uncheck the ones you don't need on that computer. First it sends whatever wasn't sent yet, and then it takes them out of its folder. They stay on your other devices, and in the main copy with their earlier versions.
+
+It also helps on the computer that stores the main copy, where files otherwise take up space twice.
+
+## The Android app
+
+It needs Android 10 or later. Install `RustBox.apk`, and on your computer go to **Devices**, **Link another device**, and scan the code.
+
+- **All your files, without filling the phone.** They come when you open them. What you mark to keep stays available without a connection, and is updated.
+- **Your photos go to the computer by themselves**, if you turn it on: to `Phone photos`, by month, over Wi-Fi. Nothing is ever deleted from the phone.
+- **It works with your other apps.** Share anything to Rust Box, or open and save its files from any app that lets you choose a file.
+- You can also create folders, move, rename, search, delete, restore, and go back to an earlier version of a file.
+- What you send without a connection waits, and goes on its own later.
+
+It uses the same code as the program for Windows to connect and encrypt, and also works with [a server you don't trust](#on-a-server-you-dont-trust).
+
+## Open files on any phone
 
 <img src="docs/phone.png" alt="The code to scan and the steps to follow on the phone" width="100%">
 
@@ -171,10 +190,12 @@ The simplest and safest way is a VPN such as [Tailscale](https://tailscale.com) 
 ## Limits
 
 - Only Windows has a program with a window. Linux has a command line server and client, and there is nothing for macOS yet.
-- It doesn't update itself: to update, open the new `.exe`.
+- It doesn't update by itself. In **Settings**, **Look for a new version** finds it, checks it and installs it; you can also open the new `.exe`.
+- The Android app shows files instead of keeping a copy of the whole folder, and it was tested on an emulated phone, not yet on many real ones. There is no app for iPhone.
 - When a large file changes, only the parts that changed are sent. Files up to 1 MB go whole, and so does what is sent to or from a device with a version before 0.11.
 - A change is noticed by the file's size and date. If a program replaces a file with another of exactly the same size and date, it goes unnoticed.
 - Links, permissions and temporary files (`*.tmp`, `*.part`, `~$*` and similar) aren't synced.
+- What you put in a folder that a computer doesn't keep is sent, and stays there too.
 - Every linked device sees every file: it's for one person or a family, not for giving out different permissions.
 - The synced folder isn't encrypted, because your programs have to open it. If you worry about theft, turn on device encryption or BitLocker in Windows.
 - The main device keeps your files twice: in the folder and in the main copy. The main copy is compressed and never repeats data, so documents take up much less there, but photos and videos don't shrink.
@@ -191,7 +212,7 @@ In **Settings**, **See the logs** has the details. The logs contain the names of
 
 ## Privacy
 
-This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. It only talks to the devices you link. There are no accounts, no telemetry and no update checks.
+This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. It only talks to the devices you link. There are no accounts and no telemetry. It looks for a new version only when you press the button, and then it asks GitHub, which sees your address like any page you visit.
 
 ## Code signing policy
 
@@ -212,6 +233,7 @@ It's written in Rust, with plain HTML, CSS and JavaScript for the panel. You nee
 | `./scripts/e2e.ps1` | end to end with the real program |
 | `cargo run -p rustbox-stress` | thousands of files, random changes and sudden kills (first run `cargo build --release -p rust-box`). With `-server`, against an encrypted server |
 | `./scripts/build.ps1` | builds `dist/` for this system, as in a release |
+| `./scripts/android.ps1` | builds `dist/RustBox.apk`. It needs the Android SDK with an NDK, and a JDK, but not Gradle |
 
 To release, set the version in `Cargo.toml` and push a tag like `v0.13.0`: GitHub Actions tests, builds and leaves a draft with the text from `.github/NOTES.md`. `0.x` versions are marked as pre-releases.
 
@@ -229,6 +251,8 @@ crates/flush       waiting for the disk once for many changes
 crates/vault       keys, encryption and cutting into chunks
 crates/link        encrypted connection and linking     crates/api  contract between both ends
 crates/desktop     Windows: tray, installer and its window, dialogs     crates/logo  the logo
+crates/update      looks for a newer version, only when asked
+crates/phone       what the Android app uses of all this; the app itself is in android/
 ```
 
 </details>

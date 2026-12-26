@@ -14,12 +14,15 @@ The `linux` files run without a window, for example on a server.
 
 - **Go back in time.** Choose a moment and see what was different in the whole folder, or in one inside it. One click puts it back that way on all your devices, and it can be undone.
 - **It stops disasters.** If a large part of your files is suddenly changed or deleted on a device, by ransomware or by mistake, nothing is sent until you answer. It isn't an antivirus: keep one.
-- **Phones, by scanning a code.** Download files or send photos to your computer over your Wi-Fi, without installing anything. The phone's browser will warn that it doesn't know your computer; the panel explains it. It isn't available when the files are on an encrypted server.
+- **An app for Android.** All your files, without filling the phone. It can copy your photos to the computer by itself, and works with the share menu and with other apps. It's new: tell us how it goes on your phone.
+- **Choose which folders each computer keeps**, for small disks or for what you don't need there.
+- **Update from the panel.** **Look for a new version**, in **Settings**, downloads it, checks it and installs it. It only looks when you ask.
+- **Any phone, by scanning a code.** Download files or send photos to your computer over your Wi-Fi, without installing anything. The phone's browser will warn that it doesn't know your computer; the panel explains it. It isn't available when the files are on an encrypted server.
 - **Copying many small files is several times faster**, and the first ones start to be sent within seconds instead of after reading the whole folder.
 - **Changes show up sooner in folders with many files**, and the program uses less of the processor while nothing happens.
 - **Changing large files no longer fills the disk.** Each device used to put every replaced version in its own trash; now it keeps up to 1 GB of them. The earlier versions in the main copy, and what you delete, are kept as always.
 
-It works together with devices that have an earlier version. To go back in time, the device that stores the files needs this one. To update, open the new `.exe`.
+It works together with devices that have an earlier version. To go back in time, the device that stores the files needs this one. This time, to update, open the new `.exe`.
 
 ### Save the recovery key
 
