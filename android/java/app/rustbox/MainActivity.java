@@ -28,6 +28,7 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
+import android.widget.Toast;
 import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -45,6 +46,8 @@ import org.json.JSONObject;
 /** The only screen: the interface is a page inside the app, which can't reach the network. */
 public final class MainActivity extends Activity {
     private static final String HOME = "https://rustbox.internal/";
+    /** The page uses what Chrome 111, from March 2023, already had. */
+    private static final int OLDEST_BROWSER = 111;
     private static final int PICK = 1;
     private static final int SCAN = 2;
     private static final int ASK_PHOTOS = 3;
@@ -100,7 +103,45 @@ public final class MainActivity extends Activity {
         });
         setContentView(all);
         take(getIntent());
+        android.content.pm.PackageInfo browser = WebView.getCurrentWebViewPackage();
+        if (browser != null && major(browser.versionName) < OLDEST_BROWSER) {
+            all.addView(tooOld(browser.packageName));
+            return;
+        }
         web.loadUrl(HOME);
+    }
+
+    private static int major(String version) {
+        try {
+            return Integer.parseInt(version.split("\\.")[0]);
+        } catch (RuntimeException e) {
+            return Integer.MAX_VALUE; // somebody else's build: better to try
+        }
+    }
+
+    /** The part of Android that shows the screens is updated apart, and some phones never did it. */
+    private View tooOld(String browser) {
+        android.widget.TextView text = new android.widget.TextView(this);
+        text.setText(R.string.too_old);
+        text.setTextSize(17);
+        android.widget.Button update = new android.widget.Button(this);
+        update.setText(R.string.update);
+        update.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("market://details?id=" + browser)));
+            } catch (android.content.ActivityNotFoundException e) {
+                Toast.makeText(this, R.string.no_store, Toast.LENGTH_LONG).show();
+            }
+        });
+        android.widget.LinearLayout box = new android.widget.LinearLayout(this);
+        box.setOrientation(android.widget.LinearLayout.VERTICAL);
+        box.setGravity(android.view.Gravity.CENTER);
+        int space = (int) (28 * getResources().getDisplayMetrics().density);
+        box.setPadding(space, space, space, space);
+        text.setPadding(0, 0, 0, space);
+        box.addView(text);
+        box.addView(update, new android.widget.LinearLayout.LayoutParams(-2, -2));
+        return box;
     }
 
     private float insetTop, insetBottom;
@@ -250,6 +291,7 @@ public final class MainActivity extends Activity {
                 files.add(data.getData());
             }
             bringAll(files, pickFolder);
+            askNotices(); // now there is something to tell, and it doesn't cover what is being chosen
         }
     }
 
@@ -365,7 +407,6 @@ public final class MainActivity extends Activity {
                     }
                 }
                 startActivityForResult(pick, PICK);
-                askNotices();
                 return none;
             case "shared":
                 List<Uri> files = new ArrayList<>(shared);

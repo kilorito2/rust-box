@@ -2,6 +2,9 @@
 <resources>
     <string name="name">Rust Box</string>
     <string name="save_to">Save to Rust Box</string>
+    <string name="too_old">This phone needs an update to show Rust Box: Android\'s own browser component (Android System WebView, or Chrome) is from before 2023.\n\nUpdate it and open Rust Box again.</string>
+    <string name="update">Update it</string>
+    <string name="no_store">There is no app store on this phone. Look for Android System WebView in the place where you get your apps.</string>
     <color name="page">#f8f8f9</color>
     <color name="box">#1b1b1b</color>
     <style name="App" parent="@android:style/Theme.Material.Light.NoActionBar">
