@@ -25,6 +25,8 @@ Save a file on one computer and it shows up on the others. No account, no subscr
 
 > [!NOTE]
 > **It's in beta.** It was tested on virtual machines running Windows 11, but on few real networks so far. Start with a test folder.
+>
+> This page describes version 0.14, which isn't out yet: the [Releases](https://github.com/kilorito2/rust-box/releases) page may still have an earlier one, without the Android app.
 
 ## What it does
 
@@ -38,7 +40,7 @@ Save a file on one computer and it shows up on the others. No account, no subscr
 <tr><td nowrap>🤝&nbsp; <b>Never picks a winner for you</b></td><td>If two people change the same file at once, both versions stay.</td></tr>
 <tr><td nowrap>🕓&nbsp; <b>Remembers</b></td><td>Deleted files and earlier versions can be restored from the panel.</td></tr>
 <tr><td nowrap>🔋&nbsp; <b>Survives power cuts</b></td><td>A file is never left half written. It was tested with sudden kills in the middle of hundreds of random changes.</td></tr>
-<tr><td nowrap>🪶&nbsp; <b>Takes up little</b></td><td>One <code>.exe</code> of about 12 MB. The main copy is compressed and stores what repeats only once.</td></tr>
+<tr><td nowrap>🪶&nbsp; <b>Takes up little</b></td><td>One <code>.exe</code> of about 13 MB. The main copy is compressed and stores what repeats only once.</td></tr>
 </table>
 
 ## Install
@@ -58,6 +60,8 @@ It needs Windows 10 or 11.
 From then on, everything happens in the folder. The icon next to the clock tells you how it's going.
 
 It installs without administrator rights; Windows may only ask for them to allow connections on the main computer. You can uninstall it from *Installed apps* in Windows; your files stay where they are.
+
+To install it on several computers, `RustBox.exe -quiet` does it without asking anything, and `RustBox.exe -uninstall -quiet` removes it.
 
 ### About the warnings
 
@@ -108,7 +112,9 @@ It also helps on the computer that stores the main copy, where files otherwise t
 
 ## The Android app
 
-It needs Android 10 or later. Install `RustBox.apk`, and on your computer go to **Devices**, **Link another device**, and scan the code.
+<img src="docs/app.png" alt="The Android app: the files, a folder shown as pictures and one of them" width="100%">
+
+It needs Android 10 or later, with Android System WebView up to date, as it is on any phone with an app store. Install `RustBox.apk`, and on your computer go to **Devices**, **Link another device**, and scan the code.
 
 - **All your files, without filling the phone.** They come when you open them. What you mark to keep stays available without a connection, and is updated.
 - **Your photos go to the computer by themselves**, if you turn it on: to `Phone photos`, by month, over Wi-Fi. Nothing is ever deleted from the phone.
@@ -191,7 +197,7 @@ The simplest and safest way is a VPN such as [Tailscale](https://tailscale.com) 
 
 - Only Windows has a program with a window. Linux has a command line server and client, and there is nothing for macOS yet.
 - It doesn't update by itself. In **Settings**, **Look for a new version** finds it, checks it and installs it; you can also open the new `.exe`.
-- The Android app shows files instead of keeping a copy of the whole folder, and it was tested on an emulated phone, not yet on many real ones. There is no app for iPhone.
+- The Android app shows files instead of keeping a copy of the whole folder, and it was tested on emulated phones with Android 10 and 15, not yet on real ones. There is no app for iPhone.
 - When a large file changes, only the parts that changed are sent. Files up to 1 MB go whole, and so does what is sent to or from a device with a version before 0.11.
 - A change is noticed by the file's size and date. If a program replaces a file with another of exactly the same size and date, it goes unnoticed.
 - Links, permissions and temporary files (`*.tmp`, `*.part`, `~$*` and similar) aren't synced.
@@ -235,7 +241,7 @@ It's written in Rust, with plain HTML, CSS and JavaScript for the panel. You nee
 | `./scripts/build.ps1` | builds `dist/` for this system, as in a release |
 | `./scripts/android.ps1` | builds `dist/RustBox.apk`. It needs the Android SDK with an NDK, and a JDK, but not Gradle |
 
-To release, set the version in `Cargo.toml` and push a tag like `v0.14.0`: GitHub Actions tests, builds and leaves a draft with the text from `.github/NOTES.md`. `0.x` versions are marked as pre-releases.
+To release, set the version in `Cargo.toml` and push a tag like `v0.14.0`: GitHub Actions tests, builds and leaves a draft with the text from `.github/NOTES.md`. `0.x` versions are marked as pre-releases. The Android app is included once the repository has its key: the variable `ANDROID_APP` set to anything, and the secrets `ANDROID_KEYSTORE` (the PKCS #12 file in Base64, with the alias `rustbox`) and `ANDROID_KEYSTORE_PASSWORD`.
 
 <details>
 <summary><b>How the code is organized</b></summary>
