@@ -72,13 +72,15 @@ pub struct Config {
     /// Asks before sending the deletion or the change of a large part of the folder. It
     /// needs somebody who can answer, with [`Handle::answer`].
     pub brake: bool,
+    /// Folders that aren't brought to this device. What is put in them here is still sent.
+    pub skip: Vec<String>,
 }
 
 impl Config {
     /// The usual options.
     pub fn new(dir: PathBuf, client: Client, token: String, name: String) -> Config {
         let (poll, rescan, quiet) = (Duration::from_secs(2), Duration::from_secs(30), Duration::from_millis(500));
-        Config { dir, client, token, name, vault: None, nearby: false, must_exist: false, poll, rescan, quiet, trash_days: 0, brake: false }
+        Config { dir, client, token, name, vault: None, nearby: false, must_exist: false, poll, rescan, quiet, trash_days: 0, brake: false, skip: Vec::new() }
     }
 }
 
@@ -189,13 +191,13 @@ impl Syncer {
     }
 
     fn open_now(cfg: Config) -> Result<Syncer, Fault> {
-        let Config { dir, client, token, name, vault, nearby, must_exist, poll, rescan, quiet, trash_days, brake } = cfg;
+        let Config { dir, client, token, name, vault, nearby, must_exist, poll, rescan, quiet, trash_days, brake, skip } = cfg;
         let (folder, gone) = Folder::open(&dir, name, must_exist)?;
         let folder = Arc::new(folder);
         let state = State::open(&dir.join(STATE_FILE))?;
         folder.clean_temp();
         let shared = Arc::new(Shared::default());
-        let core = Arc::new(Mutex::new(Core::new(state, folder.clone(), quiet, brake, shared.clone())?));
+        let core = Arc::new(Mutex::new(Core::new(state, folder.clone(), quiet, brake, &skip, shared.clone())?));
         let remote = Remote::new(client, token, vault.map(|key| Arc::new(Vault::new(key))), nearby);
         Ok(Syncer { dir, poll, rescan, trash_days, core, folder, remote, shared, gone })
     }

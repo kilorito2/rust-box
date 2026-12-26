@@ -72,6 +72,15 @@ pub struct Core {
     quiet: Duration,
     /// `None` if nobody could answer.
     brake: Option<Brake>,
+    /// Folders that this device doesn't keep, by key.
+    skip: HashSet<String>,
+    /// Those that still have to be taken out. While they are, nothing missing in them counts
+    /// as deleted.
+    leaving: HashSet<String>,
+    /// Those of them with no files left the last time.
+    empty: HashSet<String>,
+    /// How much was left to take out the last time.
+    left: (usize, usize),
     shared: Arc<Shared>,
     pub folder: Arc<Folder>,
 }
@@ -144,6 +153,18 @@ pub struct Learned {
     pub more: bool,
 }
 
+fn parent_key(key: &str) -> Option<&str> {
+    key.rsplit_once('/').map(|(up, _)| up)
+}
+
+/// Which of those folders has that path inside, or is it.
+fn within<'a>(key: &str, folders: &'a HashSet<String>) -> Option<&'a str> {
+    if folders.is_empty() {
+        return None;
+    }
+    std::iter::successors(Some(key), |k| parent_key(k)).find_map(|k| folders.get(k)).map(String::as_str)
+}
+
 fn hash_of(e: &Entry) -> &str {
     if e.is_dir { DIR_HASH } else { &e.sha256 }
 }
@@ -165,18 +186,47 @@ fn read(folder: &Arc<Folder>, f: &Found, cutter: Option<&Cutter>, stop: &Cancell
 }
 
 impl Core {
-    pub fn new(state: State, folder: Arc<Folder>, quiet: Duration, brake: bool, shared: Arc<Shared>) -> Result<Core, Fault> {
+    pub fn new(mut state: State, folder: Arc<Folder>, quiet: Duration, brake: bool, skip: &[String], shared: Arc<Shared>) -> Result<Core, Fault> {
         let brake = if brake { Some(Brake::new(state.is_held()?)) } else { None };
         let (entries, known, hashes) = (HashMap::new(), HashSet::new(), HashMap::new());
         let (dirs, trashed) = (HashMap::new(), HashMap::new());
         // The first replacement checks the limit.
         let replaced = TRIM_AFTER;
         let (thorough, quick) = (None, Duration::ZERO);
-        Ok(Core { state, entries, known, cursor: 0, hashes, dirs, trashed, replaced, thorough, quick, quiet, brake, shared, folder })
+        let mut skip: HashSet<String> = skip.iter().map(|p| key(p)).collect();
+        let all = skip.clone();
+        skip.retain(|k| parent_key(k).is_none_or(|up| within(up, &all).is_none())); // the outer one is enough
+        let (leaving, empty) = (state.use_skipped(skip.clone())?, HashSet::new());
+        let left = (usize::MAX, 0);
+        Ok(Core {
+            state,
+            entries,
+            known,
+            cursor: 0,
+            hashes,
+            dirs,
+            trashed,
+            replaced,
+            thorough,
+            quick,
+            quiet,
+            brake,
+            skip,
+            leaving,
+            empty,
+            left,
+            shared,
+            folder,
+        })
     }
 
     pub fn cursor(&self) -> i64 {
         self.cursor
+    }
+
+    #[cfg(test)]
+    pub fn leaving(&self) -> &HashSet<String> {
+        &self.leaving
     }
 
     /// Takes in a page of the server's changes.
@@ -245,6 +295,53 @@ impl Core {
         })
     }
 
+    /// The folders that have nothing left to take out stop being special: whatever is put in
+    /// them from now on is synced like the rest. Tells whether it's worth going on right
+    /// away: something that can't be taken out waits like any other problem.
+    fn finish_leaving(&mut self, snap: &Snapshot) -> Result<bool, Fault> {
+        if self.leaving.is_empty() {
+            return Ok(false);
+        }
+        let here = snap.files.iter().filter(|(_, f)| !f.is_dir).filter_map(|(key, _)| within(key, &self.leaving));
+        let noted = self.state.files.iter().filter(|(_, r)| r.base.hash != DIR_HASH).filter_map(|(key, _)| within(key, &self.leaving));
+        let (here, noted): (Vec<&str>, Vec<&str>) = (here.collect(), noted.collect());
+        let left = (here.len(), noted.len());
+        let busy: HashSet<&str> = here.into_iter().chain(noted).collect();
+        let empty: HashSet<String> = self.leaving.iter().filter(|key| !busy.contains(key.as_str())).cloned().collect();
+        // Once without files, it takes another turn to remove the folders.
+        for key in empty.intersection(&self.empty) {
+            self.state.set_skipped(key)?;
+            self.leaving.remove(key);
+        }
+        let moves = left != self.left || empty != self.empty;
+        (self.empty, self.left) = (empty, left);
+        Ok(moves && !self.leaving.is_empty())
+    }
+
+    /// What a folder that this device doesn't keep changes about what has to be done.
+    fn skipping(&self, key: &str, action: Action, local: Option<&Cached>, record: Option<&Record>, entry: Option<&Entry>) -> Action {
+        let was_dir = record.is_some_and(|r| r.base.hash == DIR_HASH);
+        if within(key, &self.leaving).is_some() {
+            return match (local, action) {
+                (None, _) if record.is_some() => Action::Forget,
+                (None, _) => Action::None,
+                // The server has it, or a later one.
+                (Some(_), Action::None | Action::Adopt | Action::Download) if entry.is_some() => Action::Evict,
+                _ => action, // first it has to be sent
+            };
+        }
+        if action != Action::DeleteRemote || !was_dir {
+            return action;
+        }
+        if within(key, &self.skip).is_some() {
+            return Action::Forget; // the others may have more inside than what was here
+        }
+        // It comes back, because inside it there is something that wasn't here to be deleted.
+        let inside = format!("{key}/");
+        let holds = self.skip.iter().any(|k| k.starts_with(&inside) && self.entries.get(k).is_some_and(|e| !e.deleted));
+        if holds { Action::Download } else { action }
+    }
+
     /// Reads the files that are new or changed, several at once, for a while. Returns what
     /// couldn't be read.
     fn read_new(&mut self, snap: &Snapshot, now: i64, cutter: Option<&Cutter>, stop: &CancellationToken) -> HashMap<String, Fault> {
@@ -302,12 +399,15 @@ impl Core {
         let mut failed = self.read_new(&snap, now, cutter, stop);
         let began = Instant::now();
         // With many files, almost all of them are just as they were.
-        let here = snap.files.iter().filter(|(key, f)| !self.settled(key, f)).map(|(key, _)| key);
+        let leaving = self.finish_leaving(&snap)?;
+        let stays = |key: &str, f: &Found| self.settled(key, f) && within(key, &self.leaving).is_none();
+        let here = snap.files.iter().filter(|(key, f)| !stays(key, f)).map(|(key, _)| key);
         let gone = self.state.files.keys().filter(|key| !snap.files.contains_key(*key));
         let there = self.entries.iter().filter(|(key, e)| !e.deleted && !snap.files.contains_key(*key) && !self.state.files.contains_key(*key));
+        let there = there.filter(|(key, _)| within(key, &self.skip).is_none());
         let keys: Vec<String> = here.chain(gone).chain(there.map(|(key, _)| key)).cloned().collect();
 
-        let (mut tasks, mut again, mut later, mut restless) = (Vec::new(), false, 0, false);
+        let (mut tasks, mut again, mut later, mut restless) = (Vec::new(), leaving, 0, false);
         for key in keys {
             if stop.is_cancelled() {
                 return Err(Fault::Canceled);
@@ -340,6 +440,9 @@ impl Core {
             let (record, entry) = (self.state.files.get(&key), self.entries.get(&key));
             let seen = entry.map(|e| Seen { version: e.version, hash: hash_of(e), deleted: e.deleted });
             let mut action = decide(local.as_ref().map(|l| l.hash.as_str()), record.map(|r| &r.base), seen);
+            if !self.skip.is_empty() {
+                action = self.skipping(&key, action, local.as_ref(), record, entry);
+            }
             if let (Action::None, Some(l), Some(r)) = (action, &local, record) {
                 let name = base_name(&l.found.path);
                 if name != base_name(&r.path) && entry.is_none_or(|e| name != base_name(&e.path)) {
@@ -359,7 +462,7 @@ impl Core {
         }
         let held = self.weigh(&mut tasks, &mut again, later, restless)?;
         // When deleting, what's inside goes before the folder.
-        let backwards = |t: &Task| matches!(t.action, Action::DeleteRemote | Action::TrashLocal);
+        let backwards = |t: &Task| matches!(t.action, Action::DeleteRemote | Action::TrashLocal | Action::Evict);
         tasks.sort_by(|a, b| {
             let keys = if backwards(a) { Reverse(&a.key).cmp(&Reverse(&b.key)) } else { a.key.cmp(&b.key) };
             a.action.cmp(&b.action).then(keys)
@@ -463,6 +566,7 @@ impl Core {
             Action::Forget => self.forget(&t.key).map(|()| false),
             Action::Adopt => self.adopt(t),
             Action::TrashLocal => self.trash_local(t),
+            Action::Evict => self.evict(t),
             Action::Download | Action::Conflict => self.make_dir(t),
             Action::None | Action::DeleteRemote | Action::Upload => Err(anyhow!("unknown action: {:?}", t.action).into()),
         }
@@ -529,6 +633,29 @@ impl Core {
             None => tracing::info!(path = t.path, "deleted on another device, sent to the local trash"),
         }
         self.forget(&t.key)?;
+        Ok(kept.is_some())
+    }
+
+    /// Takes out something that this device doesn't keep anymore.
+    fn evict(&mut self, t: &Task) -> Result<bool, Fault> {
+        let l = t.local()?;
+        // First of all: if this was cut short, a missing file that was still on record would
+        // be taken for a deletion.
+        self.forget(&t.key)?;
+        if l.found.is_dir {
+            // If there is something else inside, it stays.
+            return self.folder.remove_dir(&l.found.path).map(|_| false).map_err(Into::into);
+        }
+        self.hashes.insert(t.key.clone(), l.clone()); // if it's in use, it doesn't have to be read again
+        let taken = self.folder.to_replaced(&l.found.path)?;
+        self.hashes.remove(&t.key);
+        let same = self.folder.root.lstat(&taken).is_ok_and(|m| (m.size, m.mtime) == (l.found.size, l.found.mtime));
+        let kept = self.set_aside(&l.found.path, taken, &l.hash, same)?;
+        match &kept {
+            Some(copy) => tracing::warn!(path = t.path, copy, "edited while being taken out, keeping it"),
+            None => tracing::info!(path = t.path, "not kept on this device anymore"),
+        }
+        self.trim(l, None);
         Ok(kept.is_some())
     }
 

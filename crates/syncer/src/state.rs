@@ -1,7 +1,7 @@
 //! Remembers what was synced. It is loaded whole in memory, and every change is written
 //! to SQLite before being taken as done.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -51,7 +51,8 @@ impl State {
             "PRAGMA synchronous=NORMAL;
             CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS files (key TEXT PRIMARY KEY, path TEXT NOT NULL, version INTEGER NOT NULL,
-                sha256 TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL) WITHOUT ROWID;",
+                sha256 TEXT NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS skipped (key TEXT PRIMARY KEY) WITHOUT ROWID;",
         )?;
         let now = OffsetDateTime::now_utc().format(&Rfc3339).unwrap_or_default();
         db.execute("INSERT OR REPLACE INTO settings VALUES ('opened_at', ?)", [now])?;
@@ -87,6 +88,23 @@ impl State {
     pub fn set_held(&mut self, on: bool) -> rusqlite::Result<()> {
         let sql = if on { "INSERT OR REPLACE INTO settings VALUES ('held', '1')" } else { "DELETE FROM settings WHERE name='held'" };
         self.db.execute(sql, []).map(drop)
+    }
+
+    /// Out of the folders that this device doesn't keep, those that weren't taken out yet.
+    pub fn use_skipped(&mut self, keys: HashSet<String>) -> rusqlite::Result<HashSet<String>> {
+        let done: Vec<String> = self.db.prepare("SELECT key FROM skipped")?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        let mut left = keys;
+        for key in done {
+            if !left.remove(&key) {
+                self.db.execute("DELETE FROM skipped WHERE key=?", [key])?; // it's kept again
+            }
+        }
+        Ok(left)
+    }
+
+    /// From now on, what is missing in that folder was deleted by somebody.
+    pub fn set_skipped(&mut self, key: &str) -> rusqlite::Result<()> {
+        self.db.execute("INSERT OR REPLACE INTO skipped VALUES (?)", [key]).map(drop)
     }
 
     pub fn forget(&mut self, key: &str) -> rusqlite::Result<()> {

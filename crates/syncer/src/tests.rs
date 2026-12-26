@@ -2,6 +2,7 @@ mod brake;
 mod cloud;
 mod parts;
 mod pocket;
+mod skip;
 mod view;
 
 use std::collections::HashSet;

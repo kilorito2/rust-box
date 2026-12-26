@@ -142,6 +142,7 @@ struct Input {
     lan: Option<bool>,
     #[serde(rename = "neverhold")]
     never_hold: Option<bool>,
+    skip: Option<Vec<String>>,
     #[serde(rename = "publichost")]
     public_host: Option<String>,
     autostart: Option<bool>,
@@ -398,6 +399,7 @@ impl Panel {
                 core.apply(Settings {
                     keep_days: i.keep_days,
                     never_hold: i.never_hold,
+                    skip: i.skip,
                     lan: i.lan,
                     public_host: i.public_host,
                     autostart: i.autostart,

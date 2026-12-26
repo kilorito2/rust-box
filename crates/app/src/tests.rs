@@ -593,7 +593,7 @@ fn state_before_setting_up() {
     let want = json!({
         "version": "test", "os": std::env::consts::OS, "role": "", "device": "", "dir": "", "paused": false,
         "sync": { "phase": "starting", "total": 0, "done": 0, "current": "", "problems": [], "error": "", "held": null, "lastOk": null },
-        "server": null, "host": null, "vault": null, "isFolderMissing": false, "keepDays": 0, "neverHold": false, "autostart": true, "canPickFolder": true, "suggest": null,
+        "server": null, "host": null, "vault": null, "isFolderMissing": false, "keepDays": 0, "neverHold": false, "skip": [], "autostart": true, "canPickFolder": true, "suggest": null,
     });
     assert_eq!(s, want);
     assert_eq!(a.app().summary(), (None, "Not set up yet"));
@@ -751,5 +751,38 @@ fn undoing_disasters() {
     a.wait("restarts", || {
         a.call("POST", "/api/share", json!({ "path": "", "what": "get", "minutes": 10 })).1["error"].as_str().is_some_and(|e| e.contains("allowed to connect"))
     });
+    a.stop();
+}
+
+/// Folders that a device doesn't keep, from the panel.
+#[test]
+fn choosing_folders() {
+    let _alone = lock(&SERVERS);
+    let (mut a, mut b) = (Machine::new(), Machine::new());
+    a.setup_host();
+    let code = a.invite();
+    b.post("/api/setup", json!({ "role": "member", "dir": b.dir, "name": "Laptop", "code": code }));
+    for (path, text) in [("Big/a.txt", "1"), ("Big/In/b.txt", "2"), ("Docs/c.txt", "3")] {
+        a.write(path, text);
+    }
+    b.wait("gets them all", || b.has("Big/a.txt", "1") && b.has("Big/In/b.txt", "2") && b.has("Docs/c.txt", "3"));
+    b.ready();
+    b.refuse("/api/settings", json!({ "skip": ["../x"] }), "path");
+    b.post("/api/settings", json!({ "skip": ["Big/In", "docs/sub", "Big", "BIG/other", "Bigger"] }));
+    assert_eq!(b.state()["skip"], json!(["Big", "Bigger", "docs/sub"]));
+    b.wait("takes it out", || b.gone("Big"));
+    b.ready();
+    b.stop();
+    b.start();
+    b.ready();
+    assert!(b.gone("Big") && b.has("Docs/c.txt", "3") && a.has("Big/In/b.txt", "2"));
+
+    // The computer with the main copy can do it too: that's where the files take up twice.
+    a.post("/api/settings", json!({ "skip": ["Big"] }));
+    a.wait("takes it out", || a.gone("Big"));
+    assert_eq!(count(&a.get("/api/files?folder=Big")["files"]), 2);
+    b.post("/api/settings", json!({ "skip": [] }));
+    b.wait("has it again", || b.has("Big/a.txt", "1") && b.has("Big/In/b.txt", "2"));
+    assert!(a.gone("Big"));
     a.stop();
 }

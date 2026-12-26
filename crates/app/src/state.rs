@@ -47,6 +47,7 @@ pub struct State {
     is_folder_missing: bool,
     keep_days: i64,
     never_hold: bool,
+    skip: Vec<String>,
     /// `None` = not available.
     autostart: Option<bool>,
     can_pick_folder: bool,
@@ -141,6 +142,7 @@ impl Core {
             is_folder_missing,
             keep_days: cfg.keep_days,
             never_hold: cfg.never_hold,
+            skip: cfg.skip.clone(),
             autostart: desktop.autostart.as_ref().and_then(|on| on(()).ok()),
             can_pick_folder: desktop.pick_folder.is_some(),
             suggest: (cfg.role == Role::Unset).then(|| Suggested { name: device_name(), dir: suggest_dir(), data_dir: self.suggest_data_dir() }),

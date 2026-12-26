@@ -482,7 +482,8 @@ async function filesView() {
       button("Go back in time", () => { backFolder = folder; location.hash = "#back"; })),
     list.files.length ? h("div", { class: "table" }, h("table", {}, head(["Name"], ["Size", "num"], ["Modified", "date"], [""]),
       h("tbody", {}, list.files.map((f) => h("tr", {},
-        h("td", { class: "path" + (f.isDir ? " folder" : "") }, icon(f.isDir ? "files" : "sheet"), f.isDir ? button((search ? f.path : base(f.path)), () => go(f.path)) : button(search ? f.path : base(f.path), () => download(f.path))),
+        h("td", { class: "path" + (f.isDir ? " folder" : "") }, icon(f.isDir ? "files" : "sheet"), f.isDir ? button((search ? f.path : base(f.path)), () => go(f.path)) : button(search ? f.path : base(f.path), () => download(f.path)),
+          f.isDir && isSkipped(f.path) && h("span", { class: "tag" }, "not on this device")),
         h("td", { class: "num" }, f.isDir ? "" : size(f.size)),
         h("td", { class: "date" }, f.isDir ? "" : when(f.mtimeMs || f.modifiedAt)),
         h("td", { class: "end" }, state.host && button("Phone", () => phoneBox(f.path, false), "plain"), !f.isDir && button("Versions", () => versionsBox(f), "plain")))))))
@@ -501,6 +502,55 @@ async function versionsBox(f) {
       h("td", { class: "end" }, !v.isDeleted && button("Download", () => download(v.path, v.version), "plain"),
         i > 0 && !v.isDeleted && button("Restore", async () => { await post("/api/restore", { path: v.path, version: v.version }); dialog.close(); notice(`Restored ${base(v.path)}.`); await draw(true); }, "plain"))))))),
     h("div", { class: "actions" }, h("button", { type: "button", onclick: () => dialog.close() }, "Close")));
+  dialog.showModal();
+}
+
+// Folders that this device doesn't keep, compared the way Windows compares names.
+const plainKey = (p) => p.normalize("NFC").toLowerCase();
+const isSkipped = (path, list = state.skip) => list.some((f) => (plainKey(path) + "/").startsWith(plainKey(f) + "/"));
+
+// Chooses which folders this device keeps. What is inside each one is asked for when it's opened.
+async function foldersBox() {
+  let off = [...state.skip];
+  const rows = []; // [path, checkbox, row]
+  const paint = () => rows.forEach(([path, box, row]) => {
+    const up = path.includes("/") && isSkipped(path.slice(0, path.lastIndexOf("/")), off);
+    box.checked = !isSkipped(path, off);
+    box.disabled = up;
+    box.indeterminate = box.checked && off.some((f) => plainKey(f).startsWith(plainKey(path) + "/"));
+    row.classList.toggle("off", !box.checked);
+  });
+  const branch = async (at) => {
+    const { files } = await get("/api/files", { folder: at });
+    return files.filter((f) => f.isDir).map((f) => {
+      const box = h("input", { type: "checkbox", onchange: () => {
+        off = off.filter((o) => !(plainKey(o) + "/").startsWith(plainKey(f.path) + "/"));
+        if (!box.checked) off.push(f.path);
+        paint();
+      } });
+      const inside = h("ul", { hidden: true }), name = base(f.path);
+      const open = h("button", { type: "button", class: "plain opener", "aria-label": "Folders inside " + name, "aria-expanded": "false", onclick: act(async () => {
+        if (!inside.childElementCount) {
+          inside.replaceChildren(...await branch(f.path));
+          if (!inside.childElementCount) inside.append(h("li", { class: "soft small" }, "No folders inside."));
+          paint();
+        }
+        inside.hidden = !inside.hidden;
+        open.setAttribute("aria-expanded", String(!inside.hidden));
+      }) });
+      const row = h("li", {}, h("div", {}, open, h("label", { class: "check" }, box, h("span", {}, name))), inside);
+      rows.push([f.path, box, row]);
+      return row;
+    });
+  };
+  const top = await branch("");
+  paint();
+  dialog.replaceChildren(h("h2", {}, "Folders on this device"),
+    h("p", { class: "soft" }, `Uncheck the ones you don't need here. They stop taking up space in ${state.dir}, and stay ${state.host ? "in the main copy and " : ""}on your other devices.`),
+    top.length ? h("ul", { class: "tree" }, top) : h("p", {}, "There are no folders yet."),
+    h("p", { class: "hint" }, "Whatever wasn't sent yet is sent first. You can bring them back whenever you want."),
+    h("div", { class: "actions" }, h("button", { type: "button", onclick: () => dialog.close() }, "Cancel"),
+      button("Save", async () => { await post("/api/settings", { skip: off }); dialog.close(); notice("Setting saved."); await refresh(); }, "main")));
   dialog.showModal();
 }
 
@@ -751,6 +801,8 @@ function settingsView() {
       host && [h("br"), "Main copy: ", h("strong", {}, host.dataDir), host.storedBytes !== null && `, ${size(host.storedBytes)}`, host.freeBytes >= 0 && ` (${size(host.freeBytes)} free on the disk)`]),
     host && [h("p", { class: "hint" }, "The main copy is compressed and encrypted, and what repeats is stored only once. The files in your synced folder stay as they are, so that any program can open them: to protect those too, turn on device encryption in Windows."),
       host.storedBytes !== null && h("div", { class: "actions" }, button("See the recovery key", showKey))],
+    h("p", {}, "On this device: ", h("strong", {}, state.skip.length ? "everything except " + new Intl.ListFormat("en-US").format(state.skip.length > 4 ? [...state.skip.slice(0, 3), `${state.skip.length - 3} more folders`] : state.skip) : "every folder")),
+    h("div", { class: "actions" }, button("Choose folders", foldersBox)),
     vault && [h("p", { class: "hint" }, "Your files are encrypted end to end: they leave this device already encrypted, with their names, and the server can't read them. It does see how much they take up, how many there are and when they change. The files in your synced folder stay as they are, so that any program can open them."),
       !vault.needsKey && h("div", { class: "actions" }, button("See the recovery key", showKey))],
     host && [h("h2", {}, "Connection"),
@@ -815,7 +867,7 @@ async function draw(force = false) {
   const view = setup ? "wizard" : current();
   // Files and Trash are requested on entering or when something changed on the server.
   const last = state.server?.activity[0]?.seq;
-  const key = JSON.stringify([view, setup ? wizard : view === "files" ? [folder, search, last, state.host?.lan] : view === "back" ? [backFolder, wentBack, history14] : view === "trash" ? [last, state.keepDays] : view === "home" ? [state, history14] : state]);
+  const key = JSON.stringify([view, setup ? wizard : view === "files" ? [folder, search, last, state.host?.lan, state.skip] : view === "back" ? [backFolder, wentBack, history14] : view === "trash" ? [last, state.keepDays] : view === "home" ? [state, history14] : state]);
   if (!force && key === shown) return;
   // Never overwrite what the person is typing.
   if (!force && shown.startsWith(`["${view}"`) && main.contains(document.activeElement) && document.activeElement.matches("input[type=text], input[type=search], input[type=range], input[type=datetime-local], textarea, select")) return;

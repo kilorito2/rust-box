@@ -134,10 +134,32 @@ impl Running {
 pub struct Settings {
     pub keep_days: Option<i64>,
     pub never_hold: Option<bool>,
+    /// Folders that this device doesn't keep.
+    pub skip: Option<Vec<String>>,
     pub lan: Option<bool>,
     pub public_host: Option<String>,
     pub autostart: Option<bool>,
     pub key_saved: Option<bool>,
+}
+
+/// Leaves the outermost folders, in order.
+fn tidy_folders(mut folders: Vec<String>) -> anyhow::Result<Vec<String>> {
+    for f in &folders {
+        rustbox_api::validate_path(f)?;
+    }
+    folders.sort_by_key(|f| rustbox_api::key(f).replace('/', "\0")); // each one right before what is inside
+    let mut kept: Vec<String> = Vec::new();
+    for f in folders {
+        let key = rustbox_api::key(&f);
+        let inside = |last: &String| {
+            let last = rustbox_api::key(last);
+            key == last || key.strip_prefix(&last).is_some_and(|rest| rest.starts_with('/'))
+        };
+        if !kept.last().is_some_and(inside) {
+            kept.push(f);
+        }
+    }
+    Ok(kept)
 }
 
 impl Core {
@@ -357,6 +379,7 @@ impl Core {
         options.must_exist = !cfg.fresh;
         options.trash_days = cfg.days();
         options.brake = !cfg.never_hold;
+        options.skip = cfg.skip.clone();
         options.vault = vault;
         options.nearby = cfg.role == Role::Host;
         let mut syncer = match guard(Syncer::open(options)).await {
@@ -540,6 +563,7 @@ impl Core {
         if s.public_host.as_ref().is_some_and(|h| !h.is_empty() && !rustbox_api::valid_host(h)) {
             bail!("the address has to be name:port, for example home.example.net:47600");
         }
+        let skip = s.skip.map(tidy_folders).transpose()?;
         let old = self.config();
         let core = self.clone();
         blocking(move || {
@@ -549,6 +573,9 @@ impl Core {
             core.update(|c| {
                 c.keep_days = s.keep_days.unwrap_or(c.keep_days);
                 c.never_hold = s.never_hold.unwrap_or(c.never_hold);
+                if let Some(skip) = skip {
+                    c.skip = skip;
+                }
                 c.lan = s.lan.unwrap_or(c.lan);
                 c.key_saved = s.key_saved.unwrap_or(c.key_saved);
                 if let Some(host) = s.public_host {
@@ -558,7 +585,7 @@ impl Core {
         })
         .await?;
         let now = self.config();
-        if (now.lan, now.keep_days, now.never_hold) != (old.lan, old.keep_days, old.never_hold) {
+        if (now.lan, now.keep_days, now.never_hold, now.skip) != (old.lan, old.keep_days, old.never_hold, old.skip) {
             self.stop().await;
             self.start();
         }

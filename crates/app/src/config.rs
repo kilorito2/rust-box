@@ -40,6 +40,9 @@ pub struct Config {
     /// Sends anything without asking, even if it deletes or changes a large part.
     #[serde(rename(serialize = "neverHold", deserialize = "neverhold"), skip_serializing_if = "is_default")]
     pub never_hold: bool,
+    /// Folders that aren't kept on this device.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub skip: Vec<String>,
     pub link: Paired,
     /// The key of the files, if they are encrypted end to end, as [`Key::protect`] leaves it.
     #[serde(rename(serialize = "vaultKey", deserialize = "vaultkey"), skip_serializing_if = "String::is_empty")]
@@ -276,7 +279,7 @@ mod tests {
         let empty = r#"{"role":"","dir":"","fresh":false,"paused":false,"keepDays":0,"link":{"name":"","token":"","hosts":null,"fingerprint":""}}"#;
         assert_eq!(load(empty).unwrap(), Config::default());
         let host = load(
-            r#"{"role":"host","dir":"C:\\a \u0026 b","fresh":true,"paused":true,"keepDays":30,"later":{"x":null},
+            r#"{"role":"host","dir":"C:\\a \u0026 b","fresh":true,"paused":true,"keepDays":30,"later":{"x":null},"skip":["Photos/2019"],
             "link":{"name":"Home PC","token":"t","hosts":null,"fingerprint":"ff"},"dataDir":"D:\\data","port":47600,"lan":true,"publicHost":"a:1"}"#,
         );
         let link = Paired { name: "Home PC".into(), token: "t".into(), hosts: vec![], fingerprint: "ff".into(), vault: None };
@@ -287,6 +290,7 @@ mod tests {
             paused: true,
             keep_days: 30,
             never_hold: false,
+            skip: vec!["Photos/2019".into()],
             link,
             vault_key: String::new(),
             data_dir: r"D:\data".into(),

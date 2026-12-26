@@ -28,6 +28,8 @@ pub enum Action {
     Adopt,
     DeleteRemote,
     TrashLocal,
+    /// This device doesn't keep it anymore, but the others do. [`decide`] never picks it.
+    Evict,
     Conflict,
     Download,
     Upload,

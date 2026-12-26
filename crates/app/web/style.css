@@ -254,6 +254,17 @@ h1 + .table { margin-top: 1.25rem; }
 .code { max-width: 640px; }
 .code textarea { max-width: none; user-select: all; }
 
+td.path .tag { margin-left: 10px; color: var(--soft); font-size: .85rem; white-space: nowrap; }
+.tree { max-height: 45vh; overflow: auto; margin: 0 -8px; padding: 0 8px; }
+.tree, .tree ul { list-style: none; }
+.tree ul { margin: 0; padding: 0 0 0 28px; }
+.tree div { display: flex; align-items: center; gap: 4px; }
+.tree label { flex: 1; margin: 0; padding: 7px 0; overflow-wrap: anywhere; }
+.tree .off > div label span { color: var(--soft); }
+.opener { width: 30px; height: 30px; flex: none; }
+.opener::before { content: ""; display: block; width: 7px; height: 7px; margin: auto; border: solid var(--soft); border-width: 0 2px 2px 0; transform: translateX(-2px) rotate(-45deg); }
+.opener[aria-expanded=true]::before { transform: translateY(-2px) rotate(45deg); }
+
 dialog { border: 1px solid var(--line); border-radius: 18px; padding: 26px 28px; max-width: min(620px, calc(100vw - 32px)); background: var(--pop); color: var(--ink); backdrop-filter: var(--blur); box-shadow: 0 24px 70px #00000059; }
 dialog::backdrop { background: var(--veil); }
 dialog h2 { margin-top: 0; font-size: 1.25rem; }

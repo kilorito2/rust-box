@@ -272,6 +272,13 @@ impl Pc {
         self.syncer = Some(Syncer::open(Config { brake, ..self.same_config() }).await.unwrap());
     }
 
+    /// Chooses the folders that it doesn't keep.
+    pub async fn skip(&mut self, folders: &[&str]) {
+        self.syncer.take().unwrap().close().await;
+        let skip = folders.iter().map(|&f| f.to_owned()).collect();
+        self.syncer = Some(Syncer::open(Config { skip, brake: true, ..self.same_config() }).await.unwrap());
+    }
+
     pub async fn sync(&mut self) {
         for _ in 0..20 {
             if !self.cycle().await.unwrap_or_else(|e| panic!("{}: {e}", self.name)) {
