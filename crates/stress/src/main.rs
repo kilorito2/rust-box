@@ -306,6 +306,9 @@ fn link(a: &Machine, b: &Machine, code: Option<&str>) -> Result<()> {
         thread::sleep(Duration::from_millis(100));
     }
     b.post("setup", &json!({"role": "member", "dir": b.dir, "name": "two", "code": code?["code"]}))?;
+    for m in [a, b] {
+        m.post("settings", &json!({"neverHold": true}))?; // nobody is here to answer
+    }
     Ok(())
 }
 

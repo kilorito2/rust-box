@@ -14,6 +14,8 @@ const MANY: usize = 2000;
 const SHARE: usize = 3;
 /// Something that works slowly also counts: whatever happened in this time adds up.
 const WINDOW: Duration = Duration::from_secs(10 * 60);
+/// How long files that keep changing can put off the decision.
+const PATIENCE: Duration = Duration::from_secs(30);
 const EXAMPLES: usize = 8;
 
 /// What is waiting for an answer.
@@ -50,6 +52,8 @@ pub struct Brake {
     /// What was let through, by key.
     sent: HashMap<String, Instant>,
     before: i64,
+    /// Since when it's waiting for files that keep changing.
+    waiting: Option<Instant>,
     /// The person said that it's all right, until everything has been sent.
     allowed: bool,
     /// It stopped and nobody has answered yet.
@@ -66,6 +70,16 @@ impl Brake {
         self.stopped = false;
         self.allowed = answer == Answer::Send;
         self.sent.clear();
+    }
+
+    /// Whether it's too soon to decide: what seems lost may be among the files that are
+    /// left to read, if somebody moved them.
+    pub fn waits(&mut self, losses: &[Loss], unread: bool, restless: bool, now: Instant) -> bool {
+        if losses.len() < FEW || self.stopped || self.allowed || !(unread || restless) {
+            self.waiting = None;
+            return false;
+        }
+        unread || now.duration_since(*self.waiting.get_or_insert(now)) < PATIENCE
     }
 
     /// Decides whether to let some losses through, in a folder with `total` files. `cursor`
@@ -87,7 +101,9 @@ impl Brake {
         if self.stopped || count >= MANY || (count >= FEW && count * SHARE >= total.max(count)) {
             self.stopped = true;
             let deleted = losses.iter().filter(|l| l.deleted).count();
-            let examples = losses.iter().take(EXAMPLES).map(|l| l.path.to_owned()).collect();
+            let mut examples: Vec<_> = losses.iter().map(|l| l.path.to_owned()).collect();
+            examples.sort_unstable(); // always the same ones, however they were found
+            examples.truncate(EXAMPLES);
             return Some(Held { changed: losses.len() - deleted, deleted, sent, before: self.before, examples });
         }
         self.sent.extend(losses.iter().map(|l| (l.key.to_owned(), now)));
@@ -126,6 +142,19 @@ mod tests {
         let mut brake = Brake::default();
         check(&mut brake, 0..30, 120, now);
         assert_eq!(check(&mut brake, 30..60, 120, now + WINDOW), None, "too long ago");
+    }
+
+    #[test]
+    fn waits_for_what_is_unread() {
+        let (mut brake, now) = (Brake::default(), Instant::now());
+        let many: Vec<_> = (0..FEW).map(|_| Loss { key: "k", path: "k", deleted: true }).collect();
+        assert!(!brake.waits(&many[1..], true, true, now), "a few don't have to wait");
+        assert!(!brake.waits(&many, false, false, now));
+        assert!(brake.waits(&many, false, true, now) && brake.waits(&many, false, true, now + PATIENCE / 2));
+        assert!(!brake.waits(&many, false, true, now + PATIENCE), "a file that never rests can't keep it waiting");
+        assert!(brake.waits(&many, true, false, now + 2 * PATIENCE), "reading always ends");
+        brake.stopped = true;
+        assert!(!brake.waits(&many, true, true, now));
     }
 
     #[test]

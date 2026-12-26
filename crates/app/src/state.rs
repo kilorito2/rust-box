@@ -23,6 +23,8 @@ use crate::share::Link;
 pub const SUMMARY_TTL: Duration = Duration::from_secs(3);
 
 const UNEXPECTED: &str = "unexpected response from the server";
+/// It doesn't know what it was asked for.
+const OLD_SERVER: &str = "the device that stores the files has an earlier version of Rust Box: update it first";
 
 /// Everything the panel shows.
 #[derive(Serialize)]
@@ -242,10 +244,11 @@ async fn request_with(run: &Running, token: &str, method: Method, route: &str, p
     if res.status() == StatusCode::OK {
         return Ok(res);
     }
+    let is_unknown = matches!(res.status(), StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED);
     let body = read(res.into_body(), 1 << 16).await.ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
     match body.as_ref().and_then(|b| b.pointer("/error/message")).and_then(Value::as_str) {
         Some(message) if !message.is_empty() => bail!("{message}"),
-        _ => bail!(UNEXPECTED),
+        _ => bail!(if is_unknown { OLD_SERVER } else { UNEXPECTED }),
     }
 }
 

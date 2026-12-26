@@ -41,7 +41,7 @@ async function open(folder = "") {
   }
   show(folder && h("button", { class: "back", type: "button", onclick: () => open(folder.slice(0, Math.max(0, folder.lastIndexOf("/")))) }, "Back"),
     h("h1", {}, folder ? base(folder) : link.name || "All files"), until,
-    h("ul", {}, link.files.map((f) => h("li", {}, f.isDir
+    h("ul", {}, link.files.sort((a, b) => b.isDir - a.isDir || a.path.localeCompare(b.path, undefined, { numeric: true })).map((f) => h("li", {}, f.isDir
       ? h("button", { class: "folder", type: "button", onclick: () => open(f.path) }, h("strong", {}, base(f.path)), h("small", {}, "Open"))
       : h("a", { href: address("get", { path: f.path }) }, h("strong", {}, base(f.path)), h("small", {}, size(f.size)))))),
     !link.files.length && h("p", {}, "This folder is empty."),

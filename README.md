@@ -31,6 +31,9 @@ Save a file on one computer and it shows up on the others. No account, no subscr
 <table>
 <tr><td nowrap>⚡&nbsp; <b>Sends only what changed</b></td><td>Changing one byte of a 60 MB file moved 3.5 MB between two devices, up and down, instead of 120 MB.</td></tr>
 <tr><td nowrap>🔒&nbsp; <b>Encrypts end to end</b></td><td>On a rented server, contents, names and dates are stored without the server being able to read them.</td></tr>
+<tr><td nowrap>⏪&nbsp; <b>Goes back in time</b></td><td>See the whole folder as it was on another day, and put it back that way on all your devices with one click. It can also be undone.</td></tr>
+<tr><td nowrap>🛑&nbsp; <b>Stops disasters</b></td><td>If a large part of your files is suddenly changed or deleted, by ransomware or by mistake, it asks you before touching the other devices.</td></tr>
+<tr><td nowrap>📱&nbsp; <b>Works with your phone</b></td><td>Scan a code to download files or send photos to your computer. There's nothing to install on the phone.</td></tr>
 <tr><td nowrap>🤝&nbsp; <b>Never picks a winner for you</b></td><td>If two people change the same file at once, both versions stay.</td></tr>
 <tr><td nowrap>🕓&nbsp; <b>Remembers</b></td><td>Deleted files and earlier versions can be restored from the panel.</td></tr>
 <tr><td nowrap>🔋&nbsp; <b>Survives power cuts</b></td><td>A file is never left half written. It was tested with sudden kills in the middle of hundreds of random changes.</td></tr>
@@ -81,11 +84,30 @@ Light, dark or glass, or let it follow Windows.
 | one deletes and another changes | keeps the change |
 | another device changes a file | keeps the version this one had in `.rustbox/replaced`, up to 1 GB in total, apart from the earlier versions in the main copy |
 | you delete something | moves it to the trash, and you can restore it from the panel. You can also go back to an earlier version |
+| many files change or disappear at once | stops sending and asks you. You can bring them back, or say that it was you. If a few had already been sent, it shows how to undo those too |
 | the main device is off | lets you keep working, and everything catches up when it comes back |
 | the power goes out halfway through a copy | never leaves a file half written, and resumes when you turn the computer on |
 | the whole folder disappears, like an external disk that was unplugged | stops and asks you. It doesn't take it as you having deleted everything |
 
 Deleted files and earlier versions are kept forever, unless you choose a time limit in Settings.
+
+## Go back in time
+
+<img src="docs/back.png" alt="Going back: the chosen moment and what would change" width="100%">
+
+In **Go back**, move the slider to any moment. The panel shows what would change: what comes back, what returns to an earlier version and what goes to the trash. If you accept, it happens on all your devices. It can also be done in a single folder, from **Files**. Nothing is removed from the history, so you can undo it.
+
+It reaches as far as the time you chose to keep the earlier versions in Settings.
+
+## Open files on a phone
+
+<img src="docs/phone.png" alt="The code to scan and the steps to follow on the phone" width="100%">
+
+On the computer that stores the main copy, go to **Files** or **Devices** and choose **Open on a phone** or **Receive from a phone**. Connect the phone to the same Wi-Fi and scan the code with its camera.
+
+- The phone's browser will warn that it doesn't know the computer. It's expected: no company vouches for a computer at home. The connection is encrypted anyway.
+- Each link reaches only what you chose and lasts 10 minutes, an hour or a day. You can stop it before that in **Devices**, and closing Rust Box ends them all.
+- Whoever has the link can use it, so share it as you would share the files.
 
 ## Where the files live
 
@@ -156,6 +178,8 @@ The simplest and safest way is a VPN such as [Tailscale](https://tailscale.com) 
 - Every linked device sees every file: it's for one person or a family, not for giving out different permissions.
 - The synced folder isn't encrypted, because your programs have to open it. If you worry about theft, turn on device encryption or BitLocker in Windows.
 - The main device keeps your files twice: in the folder and in the main copy. The main copy is compressed and never repeats data, so documents take up much less there, but photos and videos don't shrink.
+- The question before a disaster isn't an antivirus: something that damages files slowly goes through, and it can't protect the main copy if the infected computer is the one that stores it. Keep an antivirus and a backup.
+- Phone links don't work with files that are encrypted end to end, and they were tested with a browser that imitates a phone, not with many real ones.
 - Don't put the folder inside OneDrive, Dropbox or a similar program.
 
 ## If something isn't working
@@ -189,7 +213,7 @@ It's written in Rust, with plain HTML, CSS and JavaScript for the panel. You nee
 | `cargo run -p rustbox-stress` | thousands of files, random changes and sudden kills (first run `cargo build --release -p rust-box`). With `-server`, against an encrypted server |
 | `./scripts/build.ps1` | builds `dist/` for this system, as in a release |
 
-To release, set the version in `Cargo.toml` and push a tag like `v0.12.0`: GitHub Actions tests, builds and leaves a draft with the text from `.github/NOTES.md`. `0.x` versions are marked as pre-releases.
+To release, set the version in `Cargo.toml` and push a tag like `v0.13.0`: GitHub Actions tests, builds and leaves a draft with the text from `.github/NOTES.md`. `0.x` versions are marked as pre-releases.
 
 <details>
 <summary><b>How the code is organized</b></summary>

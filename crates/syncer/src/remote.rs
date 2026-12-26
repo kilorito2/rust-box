@@ -114,7 +114,11 @@ impl Remote {
         let status = res.status().as_u16();
         let detail = match read(res, MAX_ERROR, self.stall).await.ok().and_then(|data| serde_json::from_slice::<ErrorBody>(&data).ok()) {
             Some(e) if !e.error.code.is_empty() => e.error,
-            _ => ErrorDetail { code: "UNEXPECTED".into(), message: "unexpected response".into() },
+            _ => {
+                let is_unknown = matches!(status, 404 | 405);
+                let message = if is_unknown { "the server has an earlier version of Rust Box: update it first" } else { "unexpected response" };
+                ErrorDetail { code: "UNEXPECTED".into(), message: message.into() }
+            }
         };
         Err(Fault::Server { status, detail })
     }

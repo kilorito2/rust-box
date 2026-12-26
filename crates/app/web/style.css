@@ -243,6 +243,7 @@ td.path button { display: inline; text-align: left; overflow-wrap: anywhere; fon
 td.path button:hover { text-decoration: underline; }
 td.folder button { font-weight: 600; }
 .num, .date { white-space: nowrap; font: 350 .85rem var(--mono); color: var(--soft); }
+.what { white-space: nowrap; }
 .num { text-align: right; }
 td.date:last-child { text-align: right; }
 .end { text-align: right; white-space: nowrap; }
@@ -274,11 +275,12 @@ dialog .actions { margin-bottom: 0; justify-content: flex-end; }
   #side #theme { margin: 10px 12px 4px 0; }
   #theme button { padding: 7px 9px; }
   #sections { order: 1; grid-column: 1 / -1; display: flex; overflow-x: auto; padding: 6px 12px 10px !important; }
-  #sections a { padding: 8px 12px; gap: 8px; }
+  #sections a { padding: 8px 12px; gap: 8px; white-space: nowrap; }
   #sections .icon { display: none; }
   .place { display: none; }
   h1 { font-size: 1.7rem; }
   td.date, th.date { display: none; }
+  td.end button { display: block; margin-left: auto; }
   .scan { flex-direction: column; }
   .qr { align-self: center; }
   .days small { font-size: 9px; }

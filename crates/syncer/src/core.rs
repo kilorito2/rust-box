@@ -307,7 +307,7 @@ impl Core {
         let there = self.entries.iter().filter(|(key, e)| !e.deleted && !snap.files.contains_key(*key) && !self.state.files.contains_key(*key));
         let keys: Vec<String> = here.chain(gone).chain(there.map(|(key, _)| key)).cloned().collect();
 
-        let (mut tasks, mut again, mut later) = (Vec::new(), false, 0);
+        let (mut tasks, mut again, mut later, mut restless) = (Vec::new(), false, 0, false);
         for key in keys {
             if stop.is_cancelled() {
                 return Err(Fault::Canceled);
@@ -321,12 +321,14 @@ impl Core {
                     Ok(Some(c)) => local = Some(c),
                     Ok(None) => {
                         again = true;
-                        later += usize::from(!f.settling(now, self.quiet));
+                        let settling = f.settling(now, self.quiet);
+                        later += usize::from(!settling);
+                        restless |= settling;
                         continue;
                     }
                     Err(Fault::Canceled) => return Err(Fault::Canceled),
                     Err(e) if matches!(e, Fault::Changing) || e.is_missing_file() => {
-                        again = true; // or it was deleted during the walk
+                        (again, restless) = (true, true); // or it was deleted during the walk
                         continue;
                     }
                     Err(e) => {
@@ -355,7 +357,7 @@ impl Core {
                 tasks.push(Task { action, path, local, remote: entry.cloned(), synced, key });
             }
         }
-        let held = self.weigh(&mut tasks, &mut again, later)?;
+        let held = self.weigh(&mut tasks, &mut again, later, restless)?;
         // When deleting, what's inside goes before the folder.
         let backwards = |t: &Task| matches!(t.action, Action::DeleteRemote | Action::TrashLocal);
         tasks.sort_by(|a, b| {
@@ -370,7 +372,7 @@ impl Core {
     }
 
     /// Looks at how much the other devices would lose, and stops if it's too much.
-    fn weigh(&mut self, tasks: &mut Vec<Task>, again: &mut bool, later: usize) -> Result<Option<Held>, Fault> {
+    fn weigh(&mut self, tasks: &mut Vec<Task>, again: &mut bool, later: usize, restless: bool) -> Result<Option<Held>, Fault> {
         // It has to be about everything, not only about what was read so far.
         let answer = if later == 0 { self.shared.take_answer() } else { None };
         let Some(brake) = &mut self.brake else { return Ok(None) };
@@ -399,7 +401,7 @@ impl Core {
         let lost = |t: &Task| overwrites(t) || (deletes(t) && t.remote.as_ref().is_some_and(|r| !here.contains(r.sha256.as_str())));
         let losses: Vec<Loss> =
             tasks.iter().filter(|t| lost(t)).map(|t| Loss { key: &t.key, path: &t.path, deleted: t.action == Action::DeleteRemote }).collect();
-        if later > 0 && !losses.is_empty() && !was_stopped {
+        if brake.waits(&losses, later > 0, restless, Instant::now()) {
             // Among what wasn't read yet there may be what seems to be missing: until that's
             // known, nothing is taken away from the others.
             drop(losses);

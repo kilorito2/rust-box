@@ -431,13 +431,17 @@ function heldBox(held) {
   const others = held.changed + held.deleted - held.examples.length;
   return h("section", { class: "warning" },
     h("h2", {}, sentence(what)),
-    h("p", {}, "It could be something you did, a mistake, or a program that is damaging your files, such as ransomware. Your other devices still have them as they were."),
+    h("p", {}, "It could be something you did, a mistake, or a program that is damaging your files, such as ransomware. These changes haven't reached your other devices."),
     h("ul", { class: "plain-list" }, held.examples.map((path) => h("li", {}, h("strong", {}, path))), others > 0 && h("li", { class: "soft" }, `and ${others.toLocaleString("en-US")} more`)),
     h("div", { class: "actions" },
-      button("Bring them back", () => confirmBox("Bring them back", "The files return to how they were on your other devices. What is in the folder now isn't lost: it goes to this device's trash. New files stay. If you didn't do this, first check this computer with an antivirus: a program that is still running would damage them again.", "Bring them back", () => answer("undo", "Bringing the files back."), false), "main"),
+      button("Bring them back", () => confirmBox("Bring them back", "The files return to how they were on your other devices. What is in the folder now isn't lost: it goes to this device's trash. New files stay. If you didn't do this, first check this computer with an antivirus: a program that is still running would damage them again.", "Bring them back", async () => {
+        await answer("undo", "Bringing the files back.");
+        if (!held.sent) return;
+        [backFolder, backTo] = ["", { to: held.before }]; // the ones that were already sent
+        location.hash = "#back";
+      }, false), "main"),
       button("It was me, send it", () => confirmBox("Send the changes", `On your other devices, ${what.replace("was ", "will be ").replaceAll("were ", "will be ")}. You can still go back in time later.`, "Send the changes", () => answer("send", "Sending the changes.")))),
-    held.sent > 0 && h("p", { class: "small" }, `${plural(held.sent, "change", "changes")} had already been sent before this was noticed. After bringing the files back, `,
-      button("go back to just before", () => { backFolder = ""; backTo = { to: held.before }; location.hash = "#back"; }, "plain"), " to undo those too."));
+    held.sent > 0 && h("p", { class: "small" }, `${plural(held.sent, "change", "changes")} had already been sent before this was noticed. If you bring the files back, the next step shows how to undo those too.`));
 }
 
 // Anyone who chose "Cancel" when Windows asked never sees that prompt again.
@@ -641,8 +645,8 @@ async function preview(place) {
       await draw(true);
       main.scrollTo(0, 0);
     }, false), "main")),
-    all > 0 && h("div", { class: "table" }, h("table", {}, head(["File"], ["What happens"], ["Last change", "date"]), h("tbody", {}, files.slice(0, 200).map((d) =>
-      h("tr", {}, h("td", { class: "path" }, icon("sheet"), d.now.path), h("td", { class: d.isLost ? "soft" : "" }, what(d)), h("td", { class: "date" }, when(d.now.modifiedAt))))))),
+    all > 0 && h("div", { class: "table" }, h("table", {}, head(["File"], ["What happens", "what"], ["Last change", "date"]), h("tbody", {}, files.slice(0, 200).map((d) =>
+      h("tr", {}, h("td", { class: "path" }, icon("sheet"), d.now.path), h("td", { class: "what" + (d.isLost ? " soft" : "") }, what(d)), h("td", { class: "date" }, when(d.now.modifiedAt))))))),
     total > Math.min(all, 200) && h("p", { class: "hint" }, `And ${(total - Math.min(all, 200)).toLocaleString("en-US")} more.`)].filter(Boolean));
 }
 
