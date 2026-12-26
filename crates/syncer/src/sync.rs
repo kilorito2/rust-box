@@ -47,6 +47,8 @@ pub struct Reconciled {
     pub again: bool,
     /// How long walking the folder took.
     pub took: Duration,
+    /// It's waiting for an answer.
+    pub held: bool,
 }
 
 impl Cycle {
@@ -81,14 +83,18 @@ impl Cycle {
         let stop = self.stop.clone();
         let cutter = self.remote.cutter_to_send().await;
         let plan = self.with_core(move |core| core.plan(cutter.as_ref(), &stop)).await?;
-        let (mut again, took) = (plan.again, plan.took);
+        let (mut again, took, held) = (plan.again, plan.took, plan.held.is_some());
+        self.shared.set_held(plan.held);
+        if held {
+            return Ok(Reconciled { again, took, held });
+        }
         self.shared.start(plan.tasks.iter().map(|t| t.action), plan.later);
         let _finish = Finish(&self.shared);
         let (moves, rest): (Vec<_>, Vec<_>) = plan.tasks.into_iter().map(Arc::new).partition(|t| t.transfers());
         for t in rest {
             let result = self.run(&t).await;
             if self.settle(&t, &mut again, result)?.is_break() {
-                return Ok(Reconciled { again, took });
+                return Ok(Reconciled { again, took, held });
             }
         }
         // Downloads first: they may set aside a file that then uploads under another name.
@@ -98,7 +104,7 @@ impl Cycle {
                 break;
             }
         }
-        Ok(Reconciled { again, took })
+        Ok(Reconciled { again, took, held })
     }
 
     /// Records how a task ended. `Break` cuts the cycle short.

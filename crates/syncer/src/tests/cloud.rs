@@ -263,8 +263,13 @@ impl Pc {
     }
 
     pub async fn reopen(&mut self) {
+        self.reopen_with(false).await;
+    }
+
+    /// With or without somebody to ask when too much changes at once.
+    pub async fn reopen_with(&mut self, brake: bool) {
         self.syncer.take().unwrap().close().await;
-        self.syncer = Some(Syncer::open(self.same_config()).await.unwrap());
+        self.syncer = Some(Syncer::open(Config { brake, ..self.same_config() }).await.unwrap());
     }
 
     pub async fn sync(&mut self) {

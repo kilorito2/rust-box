@@ -151,6 +151,21 @@ main > * { max-width: 1120px; }
 .tip div { display: flex; align-items: center; gap: 0 10px; margin-top: 5px; color: var(--soft); }
 .tip .dot { margin-right: 2px; }
 .tip b { margin-left: auto; color: var(--ink); font-variant-numeric: tabular-nums; }
+.when label { margin: 0; }
+.when input[type=range] { width: 100%; margin: 4px 0; accent-color: var(--t5); }
+.when .or { display: flex; align-items: center; gap: 10px; margin-left: auto; }
+.when .or label { font-weight: 400; color: var(--soft); white-space: nowrap; }
+.days { display: grid; grid-template-columns: repeat(14, 1fr); margin-top: 14px; }
+.days svg { display: block; width: 100%; height: 60px; border-bottom: 1px solid var(--line); }
+.days small { display: block; height: 1.7em; text-align: center; color: var(--soft); font: 12px/1.8 var(--mono); white-space: nowrap; }
+.days .kept { fill: var(--t1); }
+.days .gone { fill: var(--removed); }
+.scan { display: flex; gap: 24px; align-items: flex-start; }
+.scan ol { margin: 0; padding-left: 1.2em; }
+.scan li + li { margin-top: .5rem; }
+.qr { flex: none; width: 220px; padding: 0; border-radius: 12px; overflow: hidden; background: #fff; }
+.qr svg { display: block; width: 100%; }
+.qr path { fill: #000; }
 .unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* Controls */
@@ -166,9 +181,9 @@ button:disabled { opacity: .55; cursor: default; }
 :where(a, button, input, select, textarea, summary):focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 .actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 1.25rem 0; }
 label, legend { display: block; font-weight: 600; margin: 1.5rem 0 .4rem; padding: 0; }
-input[type=text], input[type=search], select, textarea { font: inherit; color: inherit; background: var(--field); border: 1px solid var(--edge); border-radius: 10px; padding: 9px 13px; width: 100%; max-width: 560px; }
+input[type=text], input[type=search], input[type=datetime-local], select, textarea { font: inherit; color: inherit; background: var(--field); border: 1px solid var(--edge); border-radius: 10px; padding: 9px 13px; width: 100%; max-width: 560px; }
 textarea { min-height: 7.5em; font-family: var(--mono); overflow-wrap: anywhere; resize: vertical; }
-select { width: auto; }
+select, input[type=datetime-local] { width: auto; }
 option { background: Canvas; color: CanvasText; }
 input[type=checkbox], input[type=radio] { accent-color: var(--ink); }
 .hint { color: var(--soft); font-size: .9rem; margin: .45rem 0 0; }
@@ -211,6 +226,7 @@ p.warning { max-width: 640px; }
 .plain-list { list-style: none; padding: 0; }
 .devices { list-style: none; padding: 0; display: grid; gap: 10px; margin: 1.5rem 0; }
 .devices .card { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 0; padding: 14px 20px; min-height: 62px; }
+.devices .icon { margin-right: 12px; color: var(--soft); }
 .devices strong { margin-right: 14px; font-weight: 600; overflow-wrap: anywhere; }
 .devices .note { flex: 1; }
 
@@ -263,6 +279,10 @@ dialog .actions { margin-bottom: 0; justify-content: flex-end; }
   .place { display: none; }
   h1 { font-size: 1.7rem; }
   td.date, th.date { display: none; }
+  .scan { flex-direction: column; }
+  .qr { align-self: center; }
+  .days small { font-size: 9px; }
+  .when .or { margin-left: 0; flex-wrap: wrap; }
   th, td { padding: 11px 14px; }
 }
 @media (prefers-reduced-motion: no-preference) {

@@ -200,6 +200,7 @@ fn mood(phase: Option<Phase>) -> Mood {
         Some(Phase::Ok) => Mood::Ok,
         Some(Phase::Syncing | Phase::Starting) => Mood::Busy,
         Some(Phase::Error | Phase::Unlinked) => Mood::Error,
+        Some(Phase::Held) => Mood::Asking,
         Some(Phase::Offline) | None => Mood::Off,
     }
 }

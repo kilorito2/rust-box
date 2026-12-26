@@ -12,6 +12,7 @@ gethostname = "1"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["full"] }
 hyper-util = { version = "0.1.22", features = ["full"] }
+qrcodegen = "1.8.0"
 rand = "0.10.5"
 rustbox-api = { path = "../api" }
 rustbox-host = { path = "../host" }

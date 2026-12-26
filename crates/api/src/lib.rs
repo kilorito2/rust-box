@@ -7,6 +7,8 @@ mod path;
 pub use invite::{BadInvite, Fingerprint, Invite, valid_host};
 pub use path::{BadPath, META_DIR, key, valid_client_name, valid_sha256, validate_path};
 
+use std::fmt::Write;
+
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
@@ -31,6 +33,9 @@ pub mod route {
     pub const STATUS: &str = "/api/v1/status";
     /// GET `?days=&offset=`: changes per day and device.
     pub const HISTORY: &str = "/api/v1/history";
+    /// GET `?at=` (Unix milliseconds) or `?to=`, with `&folder=&upto=&after=`: what isn't as
+    /// it was then. POST `?to=&upto=&folder=`: puts it back as it was.
+    pub const MOMENT: &str = "/api/v1/moment";
     /// GET: how contents are stored, to be able to send only the chunks that changed.
     pub const STORE: &str = "/api/v1/store";
     /// POST names of chunks: returns the chunks or, with `?missing=1`, which ones it lacks.
@@ -152,6 +157,68 @@ pub struct History {
     pub rows: Vec<HistoryRow>,
 }
 
+/// A path that isn't as it was at some moment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Difference {
+    pub now: Entry,
+    /// `None` if it wasn't there.
+    pub was: Option<Entry>,
+    /// It can't go back: what it was is no longer kept.
+    #[serde(rename = "isLost")]
+    pub lost: bool,
+}
+
+/// How many paths go back, and how. Folders aren't counted.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Totals {
+    /// Deleted since then.
+    pub recovered: i64,
+    /// Changed since then.
+    pub reverted: i64,
+    /// New since then: they go to the trash.
+    pub removed: i64,
+    pub lost: i64,
+    /// Left as they are, because of something newer in the same place.
+    pub kept: i64,
+}
+
+impl Totals {
+    pub fn count(&mut self, d: &Difference) {
+        let was_file = d.was.as_ref().is_some_and(|w| !w.is_dir);
+        if !was_file && d.now.is_dir {
+            return;
+        }
+        let which = match (was_file, d.now.deleted || d.now.is_dir) {
+            _ if d.lost => &mut self.lost,
+            (true, true) => &mut self.recovered,
+            (true, false) => &mut self.reverted,
+            (false, _) => &mut self.removed,
+        };
+        *which += 1;
+    }
+}
+
+/// What isn't as it was at some moment. `to` and `upto` are the two ends that were
+/// compared, as [`Entry::seq`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Moment {
+    pub to: i64,
+    pub upto: i64,
+    pub totals: Totals,
+    pub differences: Vec<Difference>,
+    pub has_more: bool,
+}
+
+/// What was put back. Going to `before`, up to `after`, undoes it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rewound {
+    pub before: i64,
+    pub after: i64,
+    pub totals: Totals,
+}
+
 /// Sums up the state of the server.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -233,9 +300,50 @@ pub fn param(query: Option<&str>, name: &str) -> String {
     form_urlencoded::parse(query.unwrap_or_default().as_bytes()).find(|(k, _)| k == name).map(|(_, v)| v.into_owned()).unwrap_or_default()
 }
 
+/// Percent-encodes everything except letters, numbers and `safe`.
+pub fn escape(text: &str, safe: &[u8], start: &str) -> String {
+    text.bytes().fold(start.to_owned(), |mut out, b| {
+        if b.is_ascii_alphanumeric() || safe.contains(&b) {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}"); // writing to a String doesn't fail
+        }
+        out
+    })
+}
+
+/// The `Content-Disposition` that saves a download under its name: as it is, in quotes,
+/// or encoded (RFC 2231) if it isn't plain ASCII.
+pub fn attachment(name: &str) -> String {
+    const TOKEN: &[u8] = b"!#$%&'*+-.^_`{|}~";
+    if name.bytes().any(|b| !(b' '..=b'~').contains(&b) && b != b'\t') {
+        return escape(name, b"!#$&+-.^_`{|}~", "attachment; filename*=utf-8''");
+    }
+    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || TOKEN.contains(&b)) {
+        return format!("attachment; filename={name}");
+    }
+    format!("attachment; filename=\"{}\"", name.replace('\\', r"\\").replace('"', "\\\""))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The expected values come from Go's `mime.FormatMediaType`.
+    #[test]
+    fn download_names() {
+        for (name, want) in [
+            ("note.txt", "attachment; filename=note.txt"),
+            ("it's 100%.txt", "attachment; filename=\"it's 100%.txt\""),
+            ("it's", "attachment; filename=it's"),
+            (r#"a "b" \c"#, r#"attachment; filename="a \"b\" \\c""#),
+            ("año 1*'%(x).pdf", "attachment; filename*=utf-8''a%C3%B1o%201%2A%27%25%28x%29.pdf"),
+            ("a\nb", "attachment; filename*=utf-8''a%0Ab"),
+            ("ñ!#$&+-.^_`{|}~@,;:=", "attachment; filename*=utf-8''%C3%B1!#$&+-.^_`{|}~%40%2C%3B%3A%3D"),
+        ] {
+            assert_eq!(attachment(name), want);
+        }
+    }
 
     #[test]
     fn addresses() {

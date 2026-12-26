@@ -6,7 +6,9 @@ use std::thread;
 use anyhow::Context;
 use rustbox_logo::{Look, PROBLEM, RUST, rgb};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::UI::Shell::{NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW, Shell_NotifyIconW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIcon, CreatePopupMenu, CreateWindowExW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, EndMenu, GetCursorPos, GetMessageW,
     GetSystemMetrics, HICON, HMENU, MF_BYCOMMAND, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, ModifyMenuW, PostMessageW, PostQuitMessage, RegisterClassExW,
@@ -26,6 +28,8 @@ pub enum Mood {
     Busy,
     Off,
     Error,
+    /// Something waits for an answer: it also shows a notification.
+    Asking,
 }
 
 impl Mood {
@@ -34,7 +38,7 @@ impl Mood {
             Mood::Ok => RUST,
             Mood::Busy => Look { cloud: rgb(0x62a0f5), ..RUST },
             Mood::Off => Look { cloud: rgb(0x7a7a7a), left: rgb(0xb0b0b0), right: rgb(0x8c8c8c) },
-            Mood::Error => PROBLEM,
+            Mood::Error | Mood::Asking => PROBLEM,
         }
     }
 
@@ -133,6 +137,7 @@ struct Window<'a> {
     mood: Cell<Option<Mood>>,
     text: RefCell<String>,
     paused: Cell<bool>,
+    asked: Cell<bool>,
     /// The icon is next to the clock.
     shown: Cell<bool>,
     checks: Cell<u32>,
@@ -164,6 +169,7 @@ impl<'a> Window<'a> {
                 mood: Cell::default(),
                 text: RefCell::default(),
                 paused: Cell::default(),
+                asked: Cell::default(),
                 shown: Cell::default(),
                 checks: Cell::default(),
             };
@@ -207,7 +213,7 @@ impl<'a> Window<'a> {
         if *self.text.borrow() != text {
             // SAFETY: the text outlives the call.
             let _ = unsafe { ModifyMenuW(self.menu, STATUS as u32, MF_BYCOMMAND | MF_STRING | MF_GRAYED, STATUS, &HSTRING::from(&text)) };
-            self.text.replace(text);
+            self.text.replace(text.clone());
             changed = true;
         }
         if self.paused.replace(paused) != paused {
@@ -218,6 +224,10 @@ impl<'a> Window<'a> {
         // At sign-in the program may start before the taskbar: it tries again each time.
         if changed || !self.shown.get() {
             self.notify();
+        }
+        // It's shown once, when it starts.
+        if self.asked.replace(mood == Mood::Asking) != (mood == Mood::Asking) && mood == Mood::Asking {
+            self.pop_up(&text);
         }
     }
 
@@ -230,13 +240,23 @@ impl<'a> Window<'a> {
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = WM_ICON;
         data.hIcon = self.icon.get();
-        let tip = format!("{DISPLAY_NAME}: {}", self.text.borrow());
-        let end = data.szTip.len() - 1; // the last one stays zero
-        for (to, from) in data.szTip[..end].iter_mut().zip(tip.encode_utf16()) {
-            *to = from;
-        }
+        fill(&mut data.szTip, &format!("{DISPLAY_NAME}: {}", self.text.borrow()));
         // SAFETY: `data` is complete and outlives the calls.
         self.shown.set(unsafe { Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() || Shell_NotifyIconW(NIM_ADD, &data).as_bool() });
+    }
+
+    /// Shows a notification of Windows. Clicking on it opens the panel.
+    fn pop_up(&self, text: &str) {
+        if self.hidden {
+            return;
+        }
+        let mut data = self.data();
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_WARNING;
+        fill(&mut data.szInfoTitle, DISPLAY_NAME);
+        fill(&mut data.szInfo, text);
+        // SAFETY: `data` is complete and outlives the call.
+        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
     }
 
     fn data(&self) -> NOTIFYICONDATAW {
@@ -287,7 +307,7 @@ impl Handler for Window<'_> {
     fn handle(&self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         match msg {
             WM_ICON => match lparam.0 as u32 {
-                WM_LBUTTONUP => self.act(Action::Panel),
+                WM_LBUTTONUP | NIN_BALLOONUSERCLICK => self.act(Action::Panel),
                 WM_RBUTTONUP => self.show_menu(),
                 _ => {}
             },
@@ -324,6 +344,14 @@ impl Drop for Window<'_> {
             let _ = DestroyMenu(self.menu);
         }
         delete_icon(self.icon.get());
+    }
+}
+
+/// Copies a text into a field of a fixed size, which ends with a zero.
+fn fill(field: &mut [u16], text: &str) {
+    let end = field.len() - 1;
+    for (to, from) in field[..end].iter_mut().zip(text.encode_utf16()) {
+        *to = from;
     }
 }
 

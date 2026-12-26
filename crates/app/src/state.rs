@@ -17,6 +17,7 @@ use tracing::debug;
 use crate::config::{Role, device_name, suggest_dir};
 use crate::core::{Core, Running, blocking};
 use crate::lock;
+use crate::share::Link;
 
 /// How long the answers of the server and the firewall are good for.
 pub const SUMMARY_TTL: Duration = Duration::from_secs(3);
@@ -43,6 +44,7 @@ pub struct State {
     /// Asks to choose the synced folder again.
     is_folder_missing: bool,
     keep_days: i64,
+    never_hold: bool,
     /// `None` = not available.
     autostart: Option<bool>,
     can_pick_folder: bool,
@@ -67,6 +69,8 @@ struct HostState {
     /// The history can't be opened without its recovery key.
     needs_key: bool,
     is_key_saved: bool,
+    /// Those a phone can open.
+    links: Vec<Link>,
 }
 
 /// What is specific to files that are encrypted end to end.
@@ -113,6 +117,7 @@ impl Core {
                 .map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX)),
             is_blocked: cfg.lan && self.is_blocked(),
             stored_bytes: run.and_then(Running::stored),
+            links: run.map(Running::links).unwrap_or_default(),
             needs_key,
             is_key_saved: cfg.key_saved,
             data_dir: cfg.data_dir,
@@ -133,6 +138,7 @@ impl Core {
             vault,
             is_folder_missing,
             keep_days: cfg.keep_days,
+            never_hold: cfg.never_hold,
             autostart: desktop.autostart.as_ref().and_then(|on| on(()).ok()),
             can_pick_folder: desktop.pick_folder.is_some(),
             suggest: (cfg.role == Role::Unset).then(|| Suggested { name: device_name(), dir: suggest_dir(), data_dir: self.suggest_data_dir() }),
@@ -204,6 +210,7 @@ impl Core {
             Phase::Syncing => "Syncing",
             Phase::Offline => "Offline",
             Phase::Unlinked => "Device unlinked",
+            Phase::Held => "Many files changed at once: open the panel",
             Phase::Error => "There is a problem",
         };
         (Some(sync.phase), text)

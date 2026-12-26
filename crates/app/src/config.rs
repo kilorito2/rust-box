@@ -37,6 +37,9 @@ pub struct Config {
     /// How long deletions and versions are kept; 0 = forever.
     #[serde(rename(serialize = "keepDays", deserialize = "keepdays"))]
     pub keep_days: i64,
+    /// Sends anything without asking, even if it deletes or changes a large part.
+    #[serde(rename(serialize = "neverHold", deserialize = "neverhold"), skip_serializing_if = "is_default")]
+    pub never_hold: bool,
     pub link: Paired,
     /// The key of the files, if they are encrypted end to end, as [`Key::protect`] leaves it.
     #[serde(rename(serialize = "vaultKey", deserialize = "vaultkey"), skip_serializing_if = "String::is_empty")]
@@ -283,6 +286,7 @@ mod tests {
             fresh: true,
             paused: true,
             keep_days: 30,
+            never_hold: false,
             link,
             vault_key: String::new(),
             data_dir: r"D:\data".into(),

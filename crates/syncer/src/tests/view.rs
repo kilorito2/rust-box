@@ -194,3 +194,38 @@ async fn failures() {
     c.intercept(|_, _| async { None });
     assert_eq!(view.list("").await.unwrap_err().to_string(), OFFLINE);
 }
+
+/// The server can't put back what it can't read, so the device does it.
+#[tokio::test]
+async fn back_to_a_moment() {
+    let (c, mut a, view) = start().await;
+    let mut b = c.pc("pc2").await;
+    for (path, text) in [("Docs/a.txt", "one"), ("Docs/In/b.txt", "bee"), ("swap", "a file"), ("other.txt", "x")] {
+        a.write(path, text);
+    }
+    sync_all(&mut [&mut a, &mut b]).await;
+    let then = a.tree();
+    let to = view.moment(&[]).await.unwrap().upto;
+    a.write("Docs/a.txt", "scrambled");
+    a.rm("Docs/In");
+    a.rm("swap");
+    a.write("swap/inside.txt", "now a folder");
+    a.write("other.txt", "y");
+    a.write("Docs/new.txt", "new");
+    sync_all(&mut [&mut a, &mut b]).await;
+    let after = b.tree();
+
+    let moment = view.moment(&[("to", &to.to_string()), ("folder", "docs")]).await.unwrap();
+    let totals = &moment.totals;
+    assert_eq!((totals.recovered, totals.reverted, totals.removed, totals.lost), (1, 1, 1, 0));
+    assert!(moment.differences.iter().all(|d| d.now.path.starts_with("Docs/") && d.now.sealed.is_empty()));
+    let seen = view.moment(&[("to", &to.to_string())]).await.unwrap();
+    let done = view.go_back(to, seen.upto, "").await.unwrap();
+    assert_eq!(done.totals, seen.totals);
+    sync_all(&mut [&mut a, &mut b]).await;
+    assert_eq!((a.tree(), b.tree()), (then.clone(), then));
+
+    view.go_back(done.before, done.after, "").await.unwrap();
+    sync_all(&mut [&mut a, &mut b]).await;
+    assert_eq!((a.tree(), b.tree()), (after.clone(), after), "undone");
+}

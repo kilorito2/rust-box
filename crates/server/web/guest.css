@@ -1,0 +1,24 @@
+:root { color-scheme: light dark; --page: #f8f8f9; --card: #fff; --line: #e0e0e4; --ink: #18181b; --soft: #5e5e67; --main: #18181b; --on-main: #fff; --good: #0c7a50; --alarm: #b3261e; --rust: #c4560f; }
+@media (prefers-color-scheme: dark) {
+  :root { --page: #161616; --card: #1e1e1e; --line: #2f2f2f; --ink: #f4f4f4; --soft: #a3a3a3; --main: #f4f4f4; --on-main: #141414; --good: #4fd3a0; --alarm: #ff8f85; --rust: #f2945a; }
+}
+*, ::before, ::after { box-sizing: border-box; }
+body { margin: 0; padding: max(18px, env(safe-area-inset-top)) 18px 48px; background: var(--page); color: var(--ink); font: 17px/1.5 system-ui, sans-serif; }
+header, main { max-width: 620px; margin: 0 auto; }
+header { font-weight: 600; color: var(--rust); padding-bottom: 28px; }
+h1 { font-size: 1.75rem; line-height: 1.2; font-weight: 600; margin: 0 0 6px; overflow-wrap: anywhere; }
+p { margin: 0 0 20px; color: var(--soft); }
+ul { list-style: none; margin: 20px 0; padding: 0; background: var(--card); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+ul:empty { display: none; }
+li + li { border-top: 1px solid var(--line); }
+li > * { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 56px; padding: 10px 18px; font: inherit; color: inherit; text-align: left; text-decoration: none; background: none; border: 0; }
+li strong { flex: 1; min-width: 0; font-weight: 500; overflow-wrap: anywhere; }
+li small { color: var(--soft); white-space: nowrap; }
+li .good { color: var(--good); }
+li .bad { color: var(--alarm); white-space: normal; }
+.folder strong { font-weight: 650; }
+.pick { display: block; width: 100%; padding: 17px 20px; text-align: center; font: 600 1.05rem system-ui, sans-serif; border-radius: 14px; border: 1px solid transparent; background: var(--main); color: var(--on-main); cursor: pointer; text-decoration: none; }
+.pick:focus-within, a:focus-visible, button:focus-visible { outline: 3px solid var(--rust); outline-offset: 2px; }
+.pick input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.back { padding: 10px 0; margin-bottom: 8px; font: inherit; color: var(--soft); background: none; border: 0; }
+.bad-box { color: var(--alarm); }

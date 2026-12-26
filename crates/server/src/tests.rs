@@ -6,7 +6,7 @@ use http_body_util::Full;
 use hyper::header::{CONNECTION, HeaderMap};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use rustbox_api::{Status, query};
+use rustbox_api::{Moment, Rewound, Status, query};
 use rustbox_storage::Key;
 use rustbox_testutil::TestDir;
 use sha2::{Digest, Sha256};
@@ -621,4 +621,131 @@ fn only_the_owner_manages() {
     {
         t.send(method, route, q, r#"{"secret":"0123456789abcdef"}"#, &[]).expect(403, "stores the files");
     }
+}
+
+#[test]
+fn back_to_a_moment() {
+    let f = start();
+    f.put(&[("path", "a.txt")], "one").expect(200, "");
+    f.put(&[("path", "d/b.txt")], "keep").expect(200, "");
+    let now: Moment = serde_json::from_str(&f.get(route::MOMENT, &[]).expect(200, "").body).unwrap();
+    f.put(&[("path", "a.txt"), ("baseVersion", "1")], "two").expect(200, "");
+    f.send("DELETE", route::CONTENT, &[("path", "d/b.txt"), ("baseVersion", "1")], "", &[]).expect(200, "");
+    f.put(&[("path", "new.txt")], "three").expect(200, "");
+
+    let to = now.upto.to_string();
+    let seen: Moment = serde_json::from_str(&f.get(route::MOMENT, &[("to", &to)]).expect(200, "").body).unwrap();
+    assert_eq!((seen.totals.recovered, seen.totals.reverted, seen.totals.removed, seen.differences.len()), (1, 1, 1, 3));
+    let far: Moment = serde_json::from_str(&f.get(route::MOMENT, &[("at", "4102444800000")]).expect(200, "").body).unwrap();
+    assert_eq!((far.to, far.differences.len()), (seen.upto, 0), "in the future, everything is as it is now");
+    let long_ago: Moment = serde_json::from_str(&f.get(route::MOMENT, &[("at", "1000")]).expect(200, "").body).unwrap();
+    assert_eq!((long_ago.to, long_ago.totals.removed), (0, 2));
+
+    f.get(route::MOMENT, &[("at", "x")]).expect(400, "at must be");
+    f.get(route::MOMENT, &[("to", &to), ("folder", "../x")]).expect(400, "invalid folder");
+    f.send("POST", route::MOMENT, &[("to", &to)], "", &[]).expect(400, "upto is missing");
+    f.send("PUT", route::MOMENT, &[], "", &[]).expect(405, "");
+    f.send("POST", route::MOMENT, &[("to", &to)], "", &[("authorization", "Bearer x")]).expect(401, "");
+
+    let upto = seen.upto.to_string();
+    let done: Rewound = serde_json::from_str(&f.send("POST", route::MOMENT, &[("to", &to), ("upto", &upto)], "", &[]).expect(200, "").body).unwrap();
+    assert_eq!(done.totals, seen.totals);
+    f.get(route::CONTENT, &[("path", "a.txt")]).expect(200, "one");
+    f.get(route::CONTENT, &[("path", "d/b.txt")]).expect(200, "keep");
+    f.get(route::CONTENT, &[("path", "new.txt")]).expect(404, "");
+    f.get(route::TRASH, &[]).expect(200, "new.txt");
+}
+
+const NOBODY: Pairs = &[("authorization", "")];
+
+impl Fixture {
+    fn share(&self, path: &str, takes: bool) -> (Guest, String) {
+        let (guest, secret) = self.s.share(path, takes, Duration::from_secs(60)).unwrap();
+        (guest, format!("/s/{secret}"))
+    }
+}
+
+#[test]
+fn links_hand_over_only_what_they_share() {
+    let f = start();
+    for (path, text) in [("Trip/a.txt", "one"), ("Trip/In/ñ b.html", "<script>"), ("Trip 2/secret.txt", "no"), ("other.txt", "no")] {
+        f.put(&[("path", path)], text).expect(200, "");
+    }
+    let (_, link) = f.share("trip", false);
+    let page = f.send("GET", &link, &[], "", NOBODY).expect(200, "guest.js");
+    assert!(page.header("content-security-policy").contains("script-src 'self'") && page.header("referrer-policy") == "no-referrer");
+    f.send("GET", "/s/guest.js", &[], "", NOBODY).expect(200, "XMLHttpRequest");
+    f.send("GET", "/s/guest.css", &[], "", NOBODY).expect(200, "--page");
+
+    let get = |what: &str, q: Pairs| f.send("GET", &format!("{link}/{what}"), q, "", NOBODY);
+    let list = get("list", &[]).expect(200, r#""name":"Trip""#);
+    assert!(list.body.contains(r#"{"isDir":true,"path":"In""#) && list.body.contains(r#""path":"a.txt""#) && !list.body.contains("other"), "{}", list.body);
+    get("list", &[("folder", "In")]).expect(200, r#""path":"In/ñ b.html""#);
+    let file = get("get", &[("path", "In/ñ b.html")]).expect(200, "<script>");
+    assert_eq!(file.header("content-disposition"), "attachment; filename*=utf-8''%C3%B1%20b.html");
+    assert_eq!((file.header("content-type"), file.header("x-content-type-options")), ("application/octet-stream", "nosniff"));
+    for path in ["../other.txt", "..", "/other.txt", "../Trip 2/secret.txt", "In/../../other.txt", "In\\..\\..\\other.txt", "nothing.txt", "In", ""] {
+        get("get", &[("path", path)]).expect(404, "");
+    }
+    get("list", &[("folder", "../Trip 2")]).expect(404, "");
+    f.send("PUT", &format!("{link}/put"), &[("name", "x.txt")], "x", NOBODY).expect(405, "");
+    // It's no use as the key of a device.
+    f.send("GET", route::FILES, &[], "", &[("authorization", &format!("Bearer {}", &link[3..]))]).expect(401, "");
+
+    let (guest, one) = f.share("Trip/a.txt", false);
+    f.send("GET", &format!("{one}/get"), &[("path", "../other.txt")], "", NOBODY).expect(200, "one"); // always the same file
+    f.send("GET", &format!("{one}/list"), &[], "", NOBODY).expect(200, r#""isDir":false"#);
+    f.s.unshare(guest.id);
+    f.send("GET", &format!("{one}/get"), &[], "", NOBODY).expect(410, "link_ended");
+    f.send("GET", &one, &[], "", NOBODY).expect(410, "guest.js");
+    assert_eq!(f.s.shared_links().len(), 1);
+    let (_, all) = f.share("", false);
+    f.send("GET", &format!("{all}/get"), &[("path", "other.txt")], "", NOBODY).expect(200, "no");
+    f.send("GET", &format!("{all}/list"), &[], "", NOBODY).expect(200, "Trip 2");
+}
+
+#[test]
+fn links_take_files_without_replacing_any() {
+    let f = start();
+    f.put(&[("path", "Photos/a.jpg")], "mine").expect(200, "");
+    let (_, link) = f.share("Photos", true);
+    let put = |name: &str, text: &str| f.send("PUT", &format!("{link}/put"), &[("name", name), ("mtime", "1700000000000")], text, NOBODY);
+    put("a.jpg", "theirs").expect(200, r#""a (2).jpg""#);
+    put("a.jpg", "theirs").expect(200, r#""a (2).jpg""#); // sent again
+    put("a.jpg", "another").expect(200, r#""a (3).jpg""#);
+    put("../../b.jpg", "x").expect(200, r#""b.jpg""#);
+    put("In", "").expect(200, r#""In""#);
+    f.get(route::CONTENT, &[("path", "Photos/a.jpg")]).expect(200, "mine");
+    let sent = f.get(route::CONTENT, &[("path", "Photos/a (2).jpg")]).expect(200, "theirs");
+    assert_eq!(sent.header(header::MTIME), "1700000000000");
+    f.get(route::VERSIONS, &[("path", "Photos/b.jpg")]).expect(200, "Phone link");
+    // A name that was used and deleted is free.
+    f.send("DELETE", route::CONTENT, &[("path", "Photos/b.jpg"), ("baseVersion", "1")], "", &[]).expect(200, "");
+    put("b.jpg", "y").expect(200, r#""b.jpg""#);
+    // It doesn't show what is there.
+    f.send("GET", &format!("{link}/list"), &[], "", NOBODY).expect(200, r#""files":[]"#);
+    f.send("GET", &format!("{link}/get"), &[("path", "a.jpg")], "", NOBODY).expect(405, "");
+    assert_eq!(f.temporary(), 0);
+}
+
+#[test]
+fn links_end() {
+    let f = start();
+    f.put(&[("path", "a.txt")], "one").expect(200, "");
+    let secret = f.s.share("a.txt", false, Duration::from_millis(1)).unwrap().1;
+    std::thread::sleep(Duration::from_millis(20));
+    f.send("GET", &format!("/s/{secret}/get"), &[], "", NOBODY).expect(410, "");
+    let refuse = |path: &str, takes, seconds, why: &str| {
+        let err = f.s.share(path, takes, Duration::from_secs(seconds)).unwrap_err().to_string();
+        assert!(err.contains(why), "{err}");
+    };
+    refuse("a.txt", true, 60, "in a folder");
+    refuse("nothing", false, 60, "anymore");
+    refuse("a.txt", false, 0, "24 hours");
+    refuse("a.txt", false, 24 * 60 * 60 + 1, "24 hours");
+    for _ in 0..50 {
+        f.share("a.txt", false);
+    }
+    refuse("a.txt", false, 60, "too many");
+    assert!(start_as(true).s.share("", true, Duration::from_secs(60)).unwrap_err().to_string().contains("end to end"));
 }

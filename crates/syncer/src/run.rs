@@ -44,6 +44,7 @@ impl Syncer {
         let mut last_scan: Option<Instant> = None;
         let mut last_purge: Option<Instant> = None;
         let mut dirty = true; // there is something local to look at
+        let mut held = false;
         loop {
             let event = async {
                 match &mut watcher {
@@ -82,7 +83,7 @@ impl Syncer {
                     w.refresh().await;
                 }
                 done.map(|r| {
-                    took = r.took;
+                    (took, held) = (r.took, r.held);
                     r.again
                 })
             };
@@ -109,11 +110,14 @@ impl Syncer {
             }
             if again {
                 dirty = true;
+                if held {
+                    self.shared.set(Phase::Held, String::new());
+                }
                 next = Instant::now() + DEBOUNCE.min(self.poll).max(SCAN_SHARE * took);
                 continue;
             }
             if !dirty {
-                self.shared.set(Phase::Ok, String::new());
+                self.shared.set(if held { Phase::Held } else { Phase::Ok }, String::new());
             }
             if self.trash_days > 0 && last_purge.is_none_or(|t| t.elapsed() > PURGE_EVERY) {
                 last_purge = Some(Instant::now());

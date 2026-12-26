@@ -8,7 +8,7 @@ use tokio::sync::Notify;
 
 use crate::decide::Action;
 use crate::fault::Fault;
-use crate::{Phase, Problem, Status};
+use crate::{Answer, Held, Phase, Problem, Status};
 
 const MAX_PROBLEMS: usize = 200;
 
@@ -17,6 +17,7 @@ const MAX_PROBLEMS: usize = 200;
 pub struct Shared {
     board: Mutex<Board>,
     pub kick: Notify,
+    answer: Mutex<Option<Answer>>,
 }
 
 #[derive(Default)]
@@ -33,6 +34,20 @@ struct Board {
 impl Shared {
     fn board(&self) -> MutexGuard<'_, Board> {
         self.board.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Leaves what a person decided about what is being held.
+    pub fn answer(&self, answer: Answer) {
+        *self.answer.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
+        self.kick.notify_one();
+    }
+
+    pub fn take_answer(&self) -> Option<Answer> {
+        self.answer.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    pub fn set_held(&self, held: Option<Held>) {
+        self.board().now.held = held;
     }
 
     pub fn new_round(&self) {
@@ -142,7 +157,10 @@ mod tests {
     #[test]
     fn as_the_panel_reads_it() {
         let mut s = Status { phase: Phase::Offline, ..Status::default() };
-        assert_eq!(serde_json::to_string(&s).unwrap(), r#"{"phase":"offline","total":0,"done":0,"current":"","problems":[],"error":"","lastOk":null}"#);
+        assert_eq!(
+            serde_json::to_string(&s).unwrap(),
+            r#"{"phase":"offline","total":0,"done":0,"current":"","problems":[],"error":"","held":null,"lastOk":null}"#
+        );
         s.last_ok = Some(OffsetDateTime::UNIX_EPOCH);
         assert!(serde_json::to_string(&s).unwrap().contains(r#""lastOk":"1970-01-01T00:00:00Z""#));
     }

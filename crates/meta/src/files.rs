@@ -29,18 +29,23 @@ fn select(from: &str) -> String {
 }
 
 fn entry(r: &Row) -> rusqlite::Result<Entry> {
+    entry_from(r, 0)
+}
+
+/// The same, for an entry that starts at another column.
+pub(crate) fn entry_from(r: &Row, at: usize) -> rusqlite::Result<Entry> {
     Ok(Entry {
-        path: r.get(0)?,
-        is_dir: r.get(1)?,
-        size: r.get(2)?,
-        sha256: r.get(3)?,
-        version: r.get(4)?,
-        seq: r.get(5)?,
-        deleted: r.get(6)?,
-        client: r.get(7)?,
-        modified_at: from_ms(r.get(8)?),
-        mtime: r.get(9)?,
-        sealed: r.get(10)?,
+        path: r.get(at)?,
+        is_dir: r.get(at + 1)?,
+        size: r.get(at + 2)?,
+        sha256: r.get(at + 3)?,
+        version: r.get(at + 4)?,
+        seq: r.get(at + 5)?,
+        deleted: r.get(at + 6)?,
+        client: r.get(at + 7)?,
+        modified_at: from_ms(r.get(at + 8)?),
+        mtime: r.get(at + 9)?,
+        sealed: r.get(at + 10)?,
     })
 }
 
@@ -49,7 +54,7 @@ fn entries(db: &Connection, sql: &str, args: impl Params) -> Result<Vec<Entry>> 
 }
 
 /// The current version of a path, which may be a tombstone.
-fn current(db: &Connection, key: &str) -> Result<Option<Entry>> {
+pub(crate) fn current(db: &Connection, key: &str) -> Result<Option<Entry>> {
     Ok(db.prepare_cached(&select("files f JOIN versions v ON v.seq=f.seq WHERE f.key=?"))?.query_row([key], entry).optional()?)
 }
 
@@ -59,14 +64,14 @@ fn ancestors(p: &str) -> impl Iterator<Item = &str> {
 }
 
 /// What a write would find.
-enum Check {
+pub(crate) enum Check {
     /// It's already recorded: the retry of an upload whose response was lost.
     Done(Entry),
     /// It can go ahead, over this version (0 = there is none).
     Over(i64),
 }
 
-fn check_put(db: &Connection, w: &Write, sealed: bool) -> Result<Check> {
+pub(crate) fn check_put(db: &Connection, w: &Write, sealed: bool) -> Result<Check> {
     let key = key(&w.path);
     let cur = current(db, &key)?;
     let version = cur.as_ref().map_or(0, |e| e.version);
@@ -145,21 +150,23 @@ impl Store {
     /// live has a live folder. With end-to-end encryption it can't: then it fails with
     /// [`Error::FolderMissing`].
     pub fn put(&self, w: &Write) -> Result<Entry> {
-        self.tx(|tx| {
-            let version = match check_put(tx, w, self.sealed)? {
-                Check::Done(e) => return Ok(e),
-                Check::Over(version) => version,
-            };
-            for a in ancestors(&w.path) {
-                let dir = current(tx, &key(a))?;
-                if dir.as_ref().is_some_and(|d| !d.deleted) {
-                    continue;
-                }
-                let base = dir.map_or(0, |d| d.version);
-                self.insert(tx, &Write { path: a.to_owned(), base, is_dir: true, client: w.client.clone(), ..Write::default() }, false)?;
+        self.tx(|tx| self.put_in(tx, w))
+    }
+
+    pub(crate) fn put_in(&self, tx: &Connection, w: &Write) -> Result<Entry> {
+        let version = match check_put(tx, w, self.sealed)? {
+            Check::Done(e) => return Ok(e),
+            Check::Over(version) => version,
+        };
+        for a in ancestors(&w.path) {
+            let dir = current(tx, &key(a))?;
+            if dir.as_ref().is_some_and(|d| !d.deleted) {
+                continue;
             }
-            self.insert(tx, &Write { base: version, ..w.clone() }, false)
-        })
+            let base = dir.map_or(0, |d| d.version);
+            self.insert(tx, &Write { path: a.to_owned(), base, is_dir: true, client: w.client.clone(), ..Write::default() }, false)?;
+        }
+        self.insert(tx, &Write { base: version, ..w.clone() }, false)
     }
 
     /// Leaves a tombstone if the current version is `base`. The content and the history
@@ -171,19 +178,21 @@ impl Store {
 
     /// The same, with what the devices will read about the deletion.
     pub fn delete_sealed(&self, path: &str, base: i64, client: &str, sealed: &str) -> Result<Entry> {
-        self.tx(|tx| {
-            let e = current(tx, &key(path))?.ok_or(Error::NotFound)?;
-            if e.deleted {
-                return Ok(e);
-            }
-            if e.version != base {
-                return Err(Error::VersionConflict);
-            }
-            no_children(tx, &key(path))?;
-            let (client, sealed) = (client.to_owned(), sealed.to_owned());
-            let w = Write { path: e.path, base, is_dir: e.is_dir, sha256: e.sha256, size: e.size, mtime: e.mtime, client, sealed };
-            self.insert(tx, &w, true)
-        })
+        self.tx(|tx| self.bury(tx, path, base, client, sealed))
+    }
+
+    pub(crate) fn bury(&self, tx: &Connection, path: &str, base: i64, client: &str, sealed: &str) -> Result<Entry> {
+        let e = current(tx, &key(path))?.ok_or(Error::NotFound)?;
+        if e.deleted {
+            return Ok(e);
+        }
+        if e.version != base {
+            return Err(Error::VersionConflict);
+        }
+        no_children(tx, &key(path))?;
+        let (client, sealed) = (client.to_owned(), sealed.to_owned());
+        let w = Write { path: e.path, base, is_dir: e.is_dir, sha256: e.sha256, size: e.size, mtime: e.mtime, client, sealed };
+        self.insert(tx, &w, true)
     }
 
     /// Records the version that follows `w.base` and makes it the current one.

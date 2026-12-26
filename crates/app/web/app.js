@@ -9,6 +9,9 @@ let search = "";
 let wizard = "";    // role chosen in the wizard
 let lastDir = "";   // the folder of a device that is being linked again
 let history14 = null; // changes per day, for the chart
+let backTo = 0;      // moment chosen in Go back; 0 = none yet
+let backFolder = "";
+let wentBack = null; // what was just done there, to be able to undo it
 
 // --- Utilities
 
@@ -35,6 +38,8 @@ function s(tag, props = {}, ...children) {
 const drawings = {
   home: "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h6v6h-6z",
   files: "M3.5 7a2 2 0 0 1 2-2h3.7l2 2.2h7.3a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z",
+  back: "M4.500 12a7.500 7.500 0 1 0 2.300-5.400M4.500 4.500v3.700h3.700M12 8v4.300l3 1.800",
+  phone: "M8 3.500h8a1.500 1.500 0 0 1 1.500 1.500v14a1.500 1.500 0 0 1-1.500 1.500H8A1.500 1.500 0 0 1 6.500 19V5A1.500 1.500 0 0 1 8 3.500zM11 17.500h2",
   trash: "M4.5 7h15M10 11v5.5M14 11v5.5M6.5 7l.8 11.2a1.5 1.5 0 0 0 1.5 1.3h6.4a1.5 1.5 0 0 0 1.5-1.3L17.5 7M9 7V4.500h6V7",
   devices: "M4.5 5h15a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-15a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zM9 20h6M12 16v4",
   settings: "M4 8h8M16.5 8H20M4 16h3.500M12 16h8M14.2 5.800a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.400zM9.8 13.800a2.2 2.2 0 1 0 0 4.4 2.2 2.2 0 0 0 0-4.400z",
@@ -236,6 +241,7 @@ function headline() {
     case "ok": return [sync.problems.length ? "Almost up to date" : "Up to date", "This device has the latest changes."];
     case "syncing": return ["Syncing", sync.total ? `${sync.done.toLocaleString("en-US")} of ${sync.total.toLocaleString("en-US")}. ${sync.current}` : ""];
     case "offline": return ["Offline", "Can't reach the device that stores the files. Check that it's on and connected to the network. You can keep working: changes are sent when it comes back."];
+    case "held": return ["Waiting for your answer", "Many files changed at once on this device, so nothing is sent or received until you decide."];
     case "unlinked": return ["This device was unlinked", "Your files are still here, but they no longer sync. To add it back, get a new code from the device that stores the files."];
     case "error": return ["Syncing stopped", sentence(sync.error)];
     default: return ["Checking the folder", sync.total ? `${sync.done.toLocaleString("en-US")} of ${sync.total.toLocaleString("en-US")}. ${sync.current}` : "The first time can take a while if there are many files."];
@@ -251,10 +257,11 @@ function homeView() {
   const [head, text] = headline();
   const busy = !state.paused && ["syncing", "starting"].includes(sync.phase);
   return [
-    title(head, "", ["error", "unlinked"].includes(sync.phase) && !state.paused ? "alarm" : ""),
+    title(head, "", ["error", "unlinked", "held"].includes(sync.phase) && !state.paused ? "alarm" : ""),
     text && h("p", { class: "soft" }, text),
     busy && sync.total > 0 && h("progress", { max: sync.total, value: sync.done, "aria-label": "Progress" }),
     state.isFolderMissing && !state.paused && missingFolder(),
+    sync.held && !state.paused && heldBox(sync.held),
     h("div", { class: "actions" },
       !state.isFolderMissing && button("Open the folder", () => open("sync"), "main"),
       sync.phase === "unlinked" ? button("Link it again", async () => {
@@ -406,7 +413,7 @@ function chart() {
 let historyFor = "", historyAt = 0;
 async function loadHistory() {
   const key = `${state.server?.activity[0]?.seq} ${today()}`;
-  if (!state.server || current() !== "home" || key === historyFor || Date.now() - historyAt < 5000) return;
+  if (!state.server || !["home", "back"].includes(current()) || key === historyFor || Date.now() - historyAt < 5000) return;
   historyAt = Date.now();
   try {
     history14 = await get("/api/history", { days: DAYS, offset: zone() });
@@ -415,6 +422,22 @@ async function loadHistory() {
     if (err instanceof Closed || err instanceof Locked) throw err;
     historyAt += 30000; // the main device may have an older version without this data: try once in a while
   }
+}
+
+// What happens when a program scrambles the files, or someone deletes a lot by mistake.
+function heldBox(held) {
+  const what = [held.changed && plural(held.changed, "file was changed", "files were changed"), held.deleted && plural(held.deleted, "file was deleted", "files were deleted")].filter(Boolean).join(" and ");
+  const answer = async (choice, done) => { await post("/api/held", { what: choice }); notice(done); await refresh(); };
+  const others = held.changed + held.deleted - held.examples.length;
+  return h("section", { class: "warning" },
+    h("h2", {}, sentence(what)),
+    h("p", {}, "It could be something you did, a mistake, or a program that is damaging your files, such as ransomware. Your other devices still have them as they were."),
+    h("ul", { class: "plain-list" }, held.examples.map((path) => h("li", {}, h("strong", {}, path))), others > 0 && h("li", { class: "soft" }, `and ${others.toLocaleString("en-US")} more`)),
+    h("div", { class: "actions" },
+      button("Bring them back", () => confirmBox("Bring them back", "The files return to how they were on your other devices. What is in the folder now isn't lost: it goes to this device's trash. New files stay. If you didn't do this, first check this computer with an antivirus: a program that is still running would damage them again.", "Bring them back", () => answer("undo", "Bringing the files back."), false), "main"),
+      button("It was me, send it", () => confirmBox("Send the changes", `On your other devices, ${what.replace("was ", "will be ").replaceAll("were ", "will be ")}. You can still go back in time later.`, "Send the changes", () => answer("send", "Sending the changes.")))),
+    held.sent > 0 && h("p", { class: "small" }, `${plural(held.sent, "change", "changes")} had already been sent before this was noticed. After bringing the files back, `,
+      button("go back to just before", () => { backFolder = ""; backTo = { to: held.before }; location.hash = "#back"; }, "plain"), " to undo those too."));
 }
 
 // Anyone who chose "Cancel" when Windows asked never sees that prompt again.
@@ -450,12 +473,15 @@ async function filesView() {
       ? [button("All files", () => go(""), "plain"), "/", h("span", {}, `"${search}"`)]
       : [button("All files", () => go(""), "plain"),
          parts.map((p, i) => ["/", i === parts.length - 1 ? h("span", {}, p) : button(p, () => go(parts.slice(0, i + 1).join("/")), "plain")])]),
+    !search && h("div", { class: "actions" },
+      state.host && [button("Open on a phone", () => phoneBox(folder, false)), button("Receive from a phone", () => phoneBox(folder, true))],
+      button("Go back in time", () => { backFolder = folder; location.hash = "#back"; })),
     list.files.length ? h("div", { class: "table" }, h("table", {}, head(["Name"], ["Size", "num"], ["Modified", "date"], [""]),
       h("tbody", {}, list.files.map((f) => h("tr", {},
         h("td", { class: "path" + (f.isDir ? " folder" : "") }, icon(f.isDir ? "files" : "sheet"), f.isDir ? button((search ? f.path : base(f.path)), () => go(f.path)) : button(search ? f.path : base(f.path), () => download(f.path))),
         h("td", { class: "num" }, f.isDir ? "" : size(f.size)),
         h("td", { class: "date" }, f.isDir ? "" : when(f.mtimeMs || f.modifiedAt)),
-        h("td", { class: "end" }, !f.isDir && button("Versions", () => versionsBox(f), "plain")))))))
+        h("td", { class: "end" }, state.host && button("Phone", () => phoneBox(f.path, false), "plain"), !f.isDir && button("Versions", () => versionsBox(f), "plain")))))))
       : h("p", { class: "empty" }, search ? "Nothing with that name." : "This folder is empty."),
     list.hasMore && h("p", { class: "hint" }, "There are more than shown here. Use the search to find the rest."),
   ];
@@ -472,6 +498,152 @@ async function versionsBox(f) {
         i > 0 && !v.isDeleted && button("Restore", async () => { await post("/api/restore", { path: v.path, version: v.version }); dialog.close(); notice(`Restored ${base(v.path)}.`); await draw(true); }, "plain"))))))),
     h("div", { class: "actions" }, h("button", { type: "button", onclick: () => dialog.close() }, "Close")));
   dialog.showModal();
+}
+
+// --- Phone: a link that opens by scanning it
+
+const lasts = [[10, "10 minutes"], [60, "1 hour"], [1440, "24 hours"]];
+// Waits for the server, which restarts when it starts accepting other devices.
+async function whenReady(fn) {
+  for (let i = 0; ; i++) {
+    try { return await fn(); } catch (err) { if (i > 12) throw err; await new Promise((r) => setTimeout(r, 400)); }
+  }
+}
+
+async function phoneBox(path, takes, minutes = 60) {
+  if (!state.host.lan) {
+    return confirmBox("Allow connections", "To open files on a phone, this computer has to accept connections from your network. They are always encrypted, and a phone only gets what you share with it. If Windows asks about network access, choose \"Allow\".", "Allow and continue", async () => {
+      await post("/api/settings", { lan: true });
+      await whenReady(() => post("/api/share", { path, what: takes ? "put" : "get", minutes }).then((link) => showLink(link, path, takes, minutes)));
+      await refresh();
+      return new Promise(() => {}); // the dialog already shows the link: it must not be closed
+    }, false);
+  }
+  showLink(await post("/api/share", { path, what: takes ? "put" : "get", minutes }), path, takes, minutes);
+  await refresh();
+}
+
+function showLink(link, path, takes, minutes) {
+  const name = path ? base(path) : "all your files";
+  const code = h("div", { class: "qr" });
+  const address = h("textarea", { readOnly: true, "aria-label": "Address of the link" });
+  const pick = (i) => {
+    const { url, qr } = link.places[i];
+    code.replaceChildren(s("svg", { viewBox: `-4 -4 ${qr.size + 8} ${qr.size + 8}`, role: "img", "aria-label": "Code to scan with the phone", "shape-rendering": "crispEdges" }, s("path", { d: qr.path })));
+    address.value = url;
+  };
+  pick(0);
+  dialog.replaceChildren(h("h2", {}, takes ? `Send files to ${path ? base(path) : "your folder"}` : `Open ${name} on a phone`),
+    h("div", { class: "scan" }, code, h("div", {},
+      h("ol", {}, h("li", {}, "Connect the phone to the same Wi-Fi as this computer."), h("li", {}, "Open its camera and point it at the code."),
+        h("li", {}, "The browser will warn that it doesn't know this computer. It's expected, because no company vouches for your own computer: choose Advanced or Show details, and then continue.")),
+      link.places.length > 1 && [h("label", { htmlFor: "place" }, "If it doesn't open, try another address"),
+        h("select", { id: "place", onchange: (ev) => pick(Number(ev.target.value)) }, link.places.map((p, i) => h("option", { value: i }, p.host)))])),
+    h("label", { htmlFor: "lasts" }, "It works for"),
+    h("select", { id: "lasts", onchange: (ev) => act(async () => { await post("/api/unshare", { id: link.id }); await phoneBox(path, takes, Number(ev.target.value)); })() },
+      lasts.map(([m, t]) => h("option", { value: m, selected: m === minutes }, t))),
+    h("details", {}, h("summary", {}, "Copy the address instead"), h("div", { class: "code" }, address),
+      button("Copy the address", async () => { await navigator.clipboard.writeText(address.value); notice("Address copied."); })),
+    h("p", { class: "hint" }, `Whoever has it can ${takes ? "add files to that folder, but not see or change what is there" : `download ${path ? "what is shared here" : "everything in your folder"}, but not change it`}. It also ends if you close Rust Box.`),
+    h("div", { class: "actions" }, button("Stop sharing", async () => { await post("/api/unshare", { id: link.id }); dialog.close(); notice("The link doesn't work anymore."); await refresh(); }, "danger"),
+      h("button", { type: "button", class: "main", onclick: () => dialog.close() }, "Done")));
+  if (!dialog.open) dialog.showModal();
+}
+
+const linksBox = () => state.host?.links.length > 0 && [h("h2", {}, "Open on phones"),
+  h("ul", { class: "devices" }, state.host.links.map((l) => h("li", { class: "card" }, icon("phone"), h("strong", {}, l.path || "All files"),
+    h("span", { class: "note" }, `${l.isTaking ? "receives files" : "can be downloaded"}, ${plural(l.minutesLeft, "minute", "minutes")} left`),
+    button("Stop", async () => { await post("/api/unshare", { id: l.id }); notice("The link doesn't work anymore."); await refresh(); }, "plain danger"))))];
+
+// --- Go back in time
+
+const localTime = (ms) => new Date(ms - new Date(ms).getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+const HOUR = 3600000, STEP = HOUR / 4;
+
+function backView() {
+  const now = Date.now(), start = (today() - DAYS + 1) * 86400000 - zone() * 60000;
+  const steps = Math.ceil((now - start) / STEP);
+  const chosen = typeof backTo === "number" ? backTo : 0;
+  const result = h("div", { "aria-live": "polite" });
+  const slider = h("input", { type: "range", min: 0, max: steps, value: chosen ? Math.round((chosen - start) / STEP) : steps, "aria-label": `Moment, over the last ${DAYS} days` });
+  const exact = h("input", { type: "datetime-local", id: "moment", max: localTime(now), value: localTime(chosen || now) });
+  const label = h("p", { class: "figure" }, chosen ? when(chosen) : backTo ? "Just before the changes" : "Now");
+  const choose = (ms, from) => {
+    backTo = Math.min(ms, Date.now());
+    label.textContent = when(backTo);
+    if (from !== slider) slider.value = Math.round((backTo - start) / STEP);
+    if (from !== exact) exact.value = localTime(backTo);
+    act(() => preview(result))();
+  };
+  slider.addEventListener("input", () => { label.textContent = when(start + slider.value * STEP); });
+  slider.addEventListener("change", () => choose(start + slider.value * STEP, slider));
+  exact.addEventListener("change", () => { const ms = new Date(exact.value).getTime(); if (ms) choose(ms, exact); });
+  const quick = [["1 hour ago", HOUR], ["Yesterday", 24 * HOUR], ["A week ago", 7 * 24 * HOUR]];
+  if (backTo) act(() => preview(result))();
+  return [title(backFolder ? base(backFolder) : "Your folder", "at another time"),
+    h("p", {}, "See how everything was at any moment, and put it back that way on all your devices. Nothing is lost: it's added to the history, so you can also undo it."),
+    backFolder && h("p", {}, "Only inside ", h("strong", {}, backFolder), ". ", button("Use the whole folder", () => { backFolder = ""; return draw(true); }, "plain")),
+    wentBack && undoBox(),
+    h("section", { class: "card wide when" }, h("h2", {}, "As it was on"), label, dayBars(), slider,
+      h("div", { class: "actions" }, quick.map(([t, ms]) => button(t, () => choose(Date.now() - ms))), h("span", { class: "or" }, h("label", { htmlFor: "moment" }, "Exact time"), exact))),
+    result];
+}
+
+// Under each day, how much changed: that's where a mistake shows.
+function dayBars() {
+  const rows = history14?.rows ?? [], first = today() - DAYS + 1;
+  const totals = Array.from({ length: DAYS }, (_, i) => rows.filter((r) => r.day === first + i).reduce((t, r) => [t[0] + r.changed, t[1] + r.deleted], [0, 0]));
+  const top = Math.max(1, ...totals.map(([a, b]) => a + b)), tall = (n) => n && Math.max(2, n / top * 56);
+  return h("div", { class: "days", "aria-hidden": "true" }, totals.map(([changed, deleted], i) => h("div", { title: `${dayName.format((first + i) * 86400000)}: ${plural(changed, "change", "changes")}, ${plural(deleted, "deletion", "deletions")}` },
+    s("svg", { viewBox: "0 0 20 60", preserveAspectRatio: "none" }, s("rect", { class: "gone", x: 3, width: 14, y: 60 - tall(deleted), height: tall(deleted) }), s("rect", { class: "kept", x: 3, width: 14, y: 60 - tall(deleted) - tall(changed), height: tall(changed) })),
+    h("small", {}, (DAYS - 1 - i) % 2 ? "" : dayName.format((first + i) * 86400000)))));
+}
+
+const undoBox = () => h("section", { class: "callout" }, h("h2", {}, "You went back in time"),
+  h("p", {}, summary(wentBack.totals, true), " Your devices are updating."),
+  h("div", { class: "actions" }, button("Undo it", async () => {
+    const { before, after, folder } = wentBack;
+    await post("/api/go-back", { to: before, upto: after, path: folder });
+    wentBack = null; backTo = 0;
+    notice("Everything is as it was before."); await draw(true);
+  }), button("Done", () => { wentBack = null; return draw(true); })));
+
+function summary(t, done) {
+  const parts = [t.recovered && plural(t.recovered, "deleted file", "deleted files") + (done ? " came back" : " would come back"),
+    t.reverted && plural(t.reverted, "file", "files") + (done ? " returned to an earlier version" : " would return to an earlier version"),
+    t.removed && plural(t.removed, "newer file", "newer files") + (done ? " went to the trash" : " would go to the trash")].filter(Boolean);
+  const text = parts.length > 1 ? parts.slice(0, -1).join(", ") + " and " + parts.at(-1) : parts[0] ?? (done ? "Nothing had to change" : "Everything was the same as now");
+  return text + "." + (t.lost ? ` ${plural(t.lost, "file stays", "files stay")} as now, because that version isn't kept anymore.` : "") + (t.kept ? ` ${plural(t.kept, "file was", "files were")} left alone, because something newer is in the same place.` : "");
+}
+
+let looking = 0;
+async function preview(place) {
+  const turn = ++looking;
+  place.replaceChildren(h("p", { class: "soft" }, "Looking…"));
+  let m;
+  try {
+    m = await get("/api/moment", { ...(typeof backTo === "number" ? { at: Math.floor(backTo) } : backTo), folder: backFolder });
+  } catch (err) {
+    if (turn === looking) place.replaceChildren(h("p", { class: "empty" }, err.message.includes("unexpected response") ? "The device that stores the files has an earlier version of Rust Box. Update it to go back in time." : sentence(err.message)));
+    return;
+  }
+  if (turn !== looking) return;
+  const t = m.totals, any = t.recovered + t.reverted + t.removed;
+  const files = m.differences.filter((d) => !d.now.isDir || (d.was && !d.was.isDir));
+  const what = (d) => d.isLost ? "stays as it is" : !d.was || d.was.isDir ? "goes to the trash" : d.now.isDeleted || d.now.isDir ? "comes back" : "returns to an earlier version";
+  const all = files.length, total = any + t.lost;
+  place.replaceChildren(...[h("h2", {}, "What would change"), h("p", {}, summary(t)),
+    any > 0 && h("div", { class: "actions" }, button("Go back to this moment", () => confirmBox("Go back to this moment", `${summary(t)} It happens on all your devices, and you can undo it.`, "Go back", async () => {
+      const done = await post("/api/go-back", { to: m.to, upto: m.upto, path: backFolder });
+      wentBack = { ...done, folder: backFolder };
+      backTo = 0;
+      notice("Done. Your devices are updating.");
+      await draw(true);
+      main.scrollTo(0, 0);
+    }, false), "main")),
+    all > 0 && h("div", { class: "table" }, h("table", {}, head(["File"], ["What happens"], ["Last change", "date"]), h("tbody", {}, files.slice(0, 200).map((d) =>
+      h("tr", {}, h("td", { class: "path" }, icon("sheet"), d.now.path), h("td", { class: d.isLost ? "soft" : "" }, what(d)), h("td", { class: "date" }, when(d.now.modifiedAt))))))),
+    total > Math.min(all, 200) && h("p", { class: "hint" }, `And ${(total - Math.min(all, 200)).toLocaleString("en-US")} more.`)].filter(Boolean));
 }
 
 // --- Trash
@@ -523,9 +695,7 @@ function devicesView() {
   const link = () => vault || host.lan ? newCode() : confirmBox("Allow other devices to connect",
     "This device will accept connections from your network, always encrypted and only from the ones you link. If Windows asks about network access, choose \"Allow\".", "Allow and create the code", async () => {
       await post("/api/settings", { lan: true });
-      for (let i = 0; ; i++) { // the server restarts and takes a moment
-        try { await newCode(); break; } catch (err) { if (i > 12) throw err; await new Promise((r) => setTimeout(r, 400)); }
-      }
+      await whenReady(newCode);
       await refresh();
       return new Promise(() => {}); // the dialog already shows the code: it must not be closed
     }, false);
@@ -539,6 +709,9 @@ function devicesView() {
         manages() && d.name !== state.device && button("Unlink", () => confirmBox(`Unlink ${d.name}`,
           "It stops syncing right away. The files it already has stay on that device" + (vault ? ", and so does their key." : "."), "Unlink", async () => { await post("/api/devices/remove", { id: d.id }); notice(`${d.name} was unlinked.`); await refresh(); }), "plain danger"))))
       : h("p", { class: "empty" }, "Can't reach the device that stores the files."),
+    host && [h("h2", {}, "Phones"), h("p", {}, "A phone doesn't need Rust Box: it opens a link by scanning a code."),
+      h("div", { class: "actions" }, button("Receive photos or files", () => phoneBox("", true)), button("Open my files on a phone", () => phoneBox("", false)))],
+    linksBox(),
   ];
 }
 
@@ -562,6 +735,8 @@ function settingsView() {
       h("input", { type: "radio", name: "theme", value: id, checked: theme.get() === id, onchange: () => pickTheme(id) }),
       h("span", { class: "sample sample-" + id, "aria-hidden": "true" }, h("i"), h("i"), h("i")), name))),
     state.autostart !== null && h("label", { class: "check" }, h("input", { type: "checkbox", checked: state.autostart, onchange: (ev) => save(() => ({ autostart: ev.target.checked }), "Setting saved.")() }), "Open Rust Box when the computer starts"),
+    h("label", { class: "check" }, h("input", { type: "checkbox", checked: !state.neverHold, onchange: (ev) => save(() => ({ neverHold: !ev.target.checked }), "Setting saved.")() }), "Ask before sending when many files change or disappear at once"),
+    h("p", { class: "hint" }, "It stops ransomware or a mistake on this device from reaching the others. It isn't an antivirus: keep one."),
     h("label", { htmlFor: "keep" }, host ? "Keep deleted files and earlier versions" : "Keep in this device's trash"), keep,
     h("h2", {}, "This device"),
     h("p", {}, "Synced folder: ", h("strong", {}, state.dir),
@@ -597,7 +772,7 @@ function pickTheme(id) {
   if (state && current() === "settings" && state.role) for (const el of main.querySelectorAll("[name=theme]")) el.checked = el.value === id;
 }
 
-const sections = [["home", "Home"], ["files", "Files"], ["trash", "Trash"], ["devices", "Devices"], ["settings", "Settings"]];
+const sections = [["home", "Home"], ["files", "Files"], ["back", "Go back"], ["trash", "Trash"], ["devices", "Devices"], ["settings", "Settings"]];
 let sideShown = "";
 function drawSide(force = false) {
   const view = current(), list = devices();
@@ -614,7 +789,7 @@ function drawSide(force = false) {
     h("button", { type: "button", title: name, "aria-label": "Theme: " + name.toLowerCase(), "aria-pressed": String(theme.get() === id), onclick: () => pickTheme(id) }, icon(id))));
 }
 
-const views = { home: homeView, files: filesView, trash: trashView, devices: devicesView, settings: settingsView };
+const views = { home: homeView, files: filesView, back: backView, trash: trashView, devices: devicesView, settings: settingsView };
 const current = () => { const v = location.hash.slice(1); return views[v] ? v : "home"; };
 let drawing = 0;
 
@@ -632,10 +807,10 @@ async function draw(force = false) {
   const view = setup ? "wizard" : current();
   // Files and Trash are requested on entering or when something changed on the server.
   const last = state.server?.activity[0]?.seq;
-  const key = JSON.stringify([view, setup ? wizard : view === "files" ? [folder, search, last] : view === "trash" ? [last, state.keepDays] : view === "home" ? [state, history14] : state]);
+  const key = JSON.stringify([view, setup ? wizard : view === "files" ? [folder, search, last, state.host?.lan] : view === "back" ? [backFolder, wentBack, history14] : view === "trash" ? [last, state.keepDays] : view === "home" ? [state, history14] : state]);
   if (!force && key === shown) return;
   // Never overwrite what the person is typing.
-  if (!force && shown.startsWith(`["${view}"`) && main.contains(document.activeElement) && document.activeElement.matches("input[type=text], input[type=search], textarea, select")) return;
+  if (!force && shown.startsWith(`["${view}"`) && main.contains(document.activeElement) && document.activeElement.matches("input[type=text], input[type=search], input[type=range], input[type=datetime-local], textarea, select")) return;
   const turn = ++drawing;
   const moved = !shown.startsWith(`["${view}"`);
   let content;

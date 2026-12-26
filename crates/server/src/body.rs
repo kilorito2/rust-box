@@ -43,6 +43,11 @@ pub fn text(status: StatusCode, message: &'static str) -> Response<Body> {
     whole(status, "text/plain; charset=utf-8", Bytes::from_static(message.as_bytes()))
 }
 
+/// A piece of a web page.
+pub fn page(status: StatusCode, content_type: &'static str, data: &'static str) -> Response<Body> {
+    whole(status, content_type, Bytes::from_static(data.as_bytes()))
+}
+
 pub fn json(status: StatusCode, v: &impl Serialize) -> serde_json::Result<Response<Body>> {
     let mut data = serde_json::to_vec(v)?;
     data.push(b'\n');

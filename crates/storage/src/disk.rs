@@ -75,6 +75,13 @@ impl Disk {
         Ok(Upload { sha: sha.to_owned(), hash: Sha256::new(), size: 0, cutting, parts: Vec::new(), intake: Intake::new(&self.store) })
     }
 
+    /// The same when whoever sends it can't tell its hash beforehand: [`Upload::settle`]
+    /// has to be called before finishing.
+    pub fn upload_unknown(&self) -> Upload {
+        let cutting = Cutting::new(&self.store.cipher.cutter);
+        Upload { sha: String::new(), hash: Sha256::new(), size: 0, cutting, parts: Vec::new(), intake: Intake::new(&self.store) }
+    }
+
     /// How contents are cut here, so that others can do it the same way.
     pub fn cutter(&self) -> &Cutter {
         &self.store.cipher.cutter
@@ -634,6 +641,12 @@ impl Upload {
         self.size += data.len() as u64;
         let (parts, intake) = (&mut self.parts, &mut self.intake);
         self.cutting.push(data, |chunk| store(parts, intake, chunk))
+    }
+
+    /// Takes what arrived as the whole content, and returns its hash.
+    pub fn settle(&mut self) -> String {
+        self.sha = HEXLOWER.encode(&self.hash.clone().finalize());
+        self.sha.clone()
     }
 
     /// Publishes the content, only if its hash is the declared one. Returns its size.

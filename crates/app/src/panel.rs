@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::fmt::Write;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -18,7 +17,8 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
-use rustbox_api::route;
+use rustbox_api::{attachment, escape, route};
+use rustbox_syncer::Answer;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
@@ -43,14 +43,18 @@ const USED: &str = "That link was already used. Open the panel from the program'
 
 type Body = UnsyncBoxBody<Bytes, io::Error>;
 
-const GETS: [&str; 5] = ["/api/state", "/api/files", "/api/versions", "/api/trash", "/api/history"];
-const POSTS: [&str; 18] = [
+const GETS: [&str; 6] = ["/api/state", "/api/files", "/api/versions", "/api/trash", "/api/history", "/api/moment"];
+const POSTS: [&str; 22] = [
     "/api/setup",
     "/api/pick-folder",
     "/api/restore",
+    "/api/go-back",
+    "/api/held",
     "/api/download",
     "/api/trash/empty",
     "/api/invite",
+    "/api/share",
+    "/api/unshare",
     "/api/recovery-key",
     "/api/recover",
     "/api/devices/remove",
@@ -131,8 +135,13 @@ struct Input {
     path: String,
     version: i64,
     all: bool,
+    to: i64,
+    upto: i64,
     id: i64,
+    minutes: i64,
     lan: Option<bool>,
+    #[serde(rename = "neverhold")]
+    never_hold: Option<bool>,
     #[serde(rename = "publichost")]
     public_host: Option<String>,
     autostart: Option<bool>,
@@ -290,10 +299,16 @@ impl Panel {
             "/api/versions" => (route::VERSIONS, &["path"]),
             "/api/trash" => (route::TRASH, &[]),
             "/api/history" => (route::HISTORY, &["days", "offset"]),
+            "/api/moment" => (route::MOMENT, &["at", "to", "upto", "folder", "after"]),
             _ => bail!("unknown route"),
         };
+        let values: Vec<_> = names.iter().map(|name| (*name, rustbox_api::param(query, name))).collect();
+        let params: Vec<_> = values.iter().filter(|(_, v)| !v.is_empty()).map(|(name, v)| (*name, v.as_str())).collect();
         if let Some(view) = self.core.view() {
             let get = |name| rustbox_api::param(query, name);
+            if route == "/api/moment" {
+                return Ok(serde_json::to_value(view.moment(&params).await?)?);
+            }
             let list = match route {
                 "/api/files" if !get("q").is_empty() => view.search(&get("q")).await,
                 "/api/files" => view.list(&get("folder")).await,
@@ -303,8 +318,6 @@ impl Panel {
             };
             return Ok(serde_json::to_value(list?)?);
         }
-        let values: Vec<_> = names.iter().map(|name| (*name, rustbox_api::param(query, name))).collect();
-        let params: Vec<_> = values.iter().filter(|(_, v)| !v.is_empty()).map(|(name, v)| (*name, v.as_str())).collect();
         self.core.ask(Method::GET, remote, &params).await
     }
 
@@ -334,6 +347,23 @@ impl Panel {
                 core.sync_now();
                 return restored;
             }
+            "/api/go-back" => {
+                let i = input?;
+                if i.upto <= 0 {
+                    bail!("invalid request"); // what was seen has to be told, so that nothing newer is touched
+                }
+                let done = match core.view() {
+                    Some(view) => view.go_back(i.to, i.upto, &i.path).await.and_then(|done| Ok(serde_json::to_value(done)?)),
+                    None => core.ask(Method::POST, route::MOMENT, &[("to", &i.to.to_string()), ("upto", &i.upto.to_string()), ("folder", &i.path)]).await,
+                };
+                core.sync_now();
+                return done;
+            }
+            "/api/held" => match input?.what.as_str() {
+                "send" => core.answer(Answer::Send)?,
+                "undo" => core.answer(Answer::Undo)?,
+                _ => bail!("invalid request"),
+            },
             "/api/download" => {
                 let i = input?;
                 return Ok(json!({ "url": self.ticket(i.path, i.version) }));
@@ -347,12 +377,30 @@ impl Panel {
                 return Ok(json!({ "freedBytes": core.empty_trash(i.path).await? }));
             }
             "/api/invite" => return Ok(json!({ "code": core.invite().await?, "minutes": rustbox_host::INVITE_TTL.as_secs() / 60 })),
+            "/api/share" => {
+                let i = input?;
+                let takes = match i.what.as_str() {
+                    "get" => false,
+                    "put" => true,
+                    _ => bail!("invalid request"),
+                };
+                return core.share(i.path, takes, i.minutes).await;
+            }
+            "/api/unshare" => core.unshare(input?.id).await?,
             "/api/recovery-key" => return Ok(json!({ "key": core.recovery_key().await? })),
             "/api/recover" => core.recover(input?.code).await?,
             "/api/devices/remove" => core.remove_device(input?.id).await?,
             "/api/settings" => {
                 let i = input?;
-                core.apply(Settings { keep_days: i.keep_days, lan: i.lan, public_host: i.public_host, autostart: i.autostart, key_saved: i.key_saved }).await?;
+                core.apply(Settings {
+                    keep_days: i.keep_days,
+                    never_hold: i.never_hold,
+                    lan: i.lan,
+                    public_host: i.public_host,
+                    autostart: i.autostart,
+                    key_saved: i.key_saved,
+                })
+                .await?;
             }
             "/api/pause" => {
                 let on = input?.paused;
@@ -494,31 +542,6 @@ fn base(path: &str) -> &str {
     }
 }
 
-/// Percent-encodes everything except letters, numbers and `safe`.
-fn escape(text: &str, safe: &[u8], start: &str) -> String {
-    text.bytes().fold(start.to_owned(), |mut out, b| {
-        if b.is_ascii_alphanumeric() || safe.contains(&b) {
-            out.push(char::from(b));
-        } else {
-            let _ = write!(out, "%{b:02X}"); // writing to a String doesn't fail
-        }
-        out
-    })
-}
-
-/// The `Content-Disposition` that saves a download under its name: as it is, in quotes,
-/// or encoded (RFC 2231) if it isn't plain ASCII.
-fn attachment(name: &str) -> String {
-    const TOKEN: &[u8] = b"!#$%&'*+-.^_`{|}~";
-    if name.bytes().any(|b| !(b' '..=b'~').contains(&b) && b != b'\t') {
-        return escape(name, b"!#$&+-.^_`{|}~", "attachment; filename*=utf-8''");
-    }
-    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || TOKEN.contains(&b)) {
-        return format!("attachment; filename={name}");
-    }
-    format!("attachment; filename=\"{}\"", name.replace('\\', r"\\").replace('"', "\\\""))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,22 +554,6 @@ mod tests {
         assert!(parse(b"null").is_some() && parse(b"{}").is_some());
         for bad in ["", "[]", "\"x\"", "{", r#"{"version":"1"}"#, r#"{"version":1.5}"#, r#"{"all":1}"#] {
             assert!(parse(bad.as_bytes()).is_none(), "{bad}");
-        }
-    }
-
-    /// The expected values come from Go's `mime.FormatMediaType`.
-    #[test]
-    fn download_names() {
-        for (name, want) in [
-            ("note.txt", "attachment; filename=note.txt"),
-            ("it's 100%.txt", "attachment; filename=\"it's 100%.txt\""),
-            ("it's", "attachment; filename=it's"),
-            (r#"a "b" \c"#, r#"attachment; filename="a \"b\" \\c""#),
-            ("año 1*'%(x).pdf", "attachment; filename*=utf-8''a%C3%B1o%201%2A%27%25%28x%29.pdf"),
-            ("a\nb", "attachment; filename*=utf-8''a%0Ab"),
-            ("ñ!#$&+-.^_`{|}~@,;:=", "attachment; filename*=utf-8''%C3%B1!#$&+-.^_`{|}~%40%2C%3B%3A%3D"),
-        ] {
-            assert_eq!(attachment(name), want);
         }
     }
 

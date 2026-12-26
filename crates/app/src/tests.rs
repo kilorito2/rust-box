@@ -592,8 +592,8 @@ fn state_before_setting_up() {
     assert_eq!(suggest["dataDir"], json!(a.home.join("server")));
     let want = json!({
         "version": "test", "os": std::env::consts::OS, "role": "", "device": "", "dir": "", "paused": false,
-        "sync": { "phase": "starting", "total": 0, "done": 0, "current": "", "problems": [], "error": "", "lastOk": null },
-        "server": null, "host": null, "vault": null, "isFolderMissing": false, "keepDays": 0, "autostart": true, "canPickFolder": true, "suggest": null,
+        "sync": { "phase": "starting", "total": 0, "done": 0, "current": "", "problems": [], "error": "", "held": null, "lastOk": null },
+        "server": null, "host": null, "vault": null, "isFolderMissing": false, "keepDays": 0, "neverHold": false, "autostart": true, "canPickFolder": true, "suggest": null,
     });
     assert_eq!(s, want);
     assert_eq!(a.app().summary(), (None, "Not set up yet"));
@@ -686,4 +686,70 @@ fn closes_while_linking() {
     assert!(!a.dir.exists(), "the empty folder was left behind");
     a.start();
     assert_eq!(a.state()["role"], "");
+}
+
+/// The panel's way through going back in time, too much changing at once and phones.
+#[test]
+fn undoing_disasters() {
+    let _alone = lock(&SERVERS);
+    let (mut a, b) = (Machine::new(), Machine::new());
+    a.setup_host();
+    let code = a.invite();
+    b.post("/api/setup", json!({ "role": "member", "dir": b.dir, "name": "Laptop", "code": code }));
+    b.ready();
+    for i in 0..50 {
+        a.write(&format!("d/{i}.txt"), &format!("text {i}"));
+    }
+    b.wait("gets them all", || b.has("d/49.txt", "text 49"));
+    b.server("knows them all", files(50));
+    b.ready();
+    let then = b.get("/api/moment?to=0")["upto"].clone();
+
+    // Something scrambles the laptop.
+    for i in 0..50 {
+        b.write(&format!("d/{i}.txt"), "scrambled");
+    }
+    b.wait("stops", || b.phase() == "held");
+    let held = b.state()["sync"]["held"].clone();
+    assert!(held["changed"].as_u64().unwrap() + held["sent"].as_u64().unwrap() <= 50 && count(&held["examples"]) == 8, "{held}");
+    assert_eq!(b.app().summary().1, "Many files changed at once: open the panel");
+    b.refuse("/api/held", json!({ "what": "x" }), "invalid request");
+    a.refuse("/api/held", json!({ "what": "undo" }), "nothing is waiting");
+    b.post("/api/held", json!({ "what": "undo" }));
+    b.ready();
+    b.wait("has them back", || (0..50).filter(|i| b.has(&format!("d/{i}.txt"), &format!("text {i}"))).count() >= 50 - held["sent"].as_u64().unwrap() as usize);
+
+    // Without the question, everything goes, and going back fixes it from any device.
+    b.post("/api/settings", json!({ "neverHold": true }));
+    assert_eq!(b.state()["neverHold"], true);
+    b.ready();
+    fs::remove_dir_all(b.dir.join("d")).unwrap();
+    a.wait("loses them", || a.gone("d"));
+    b.ready();
+    let seen = b.get(&format!("/api/moment?to={then}"));
+    assert_eq!(seen["totals"]["recovered"], 50, "{seen}");
+    b.refuse("/api/go-back", json!({ "to": then }), "invalid request");
+    let done = b.post("/api/go-back", json!({ "to": then, "upto": seen["upto"], "path": "" }));
+    assert_eq!(done["totals"]["recovered"], 50, "{done}");
+    for m in [&a, &b] {
+        m.wait("has them again", || (0..50).all(|i| m.has(&format!("d/{i}.txt"), &format!("text {i}"))));
+    }
+
+    // A phone.
+    b.refuse("/api/share", json!({ "path": "d", "what": "get", "minutes": 10 }), "stores the files");
+    a.refuse("/api/share", json!({ "path": "d", "what": "get" }), "24 hours");
+    a.refuse("/api/share", json!({ "path": "d", "what": "x", "minutes": 10 }), "invalid request");
+    let link = a.post("/api/share", json!({ "path": "d", "what": "put", "minutes": 10 }));
+    let url = link["places"][0]["url"].as_str().unwrap();
+    assert!(url.starts_with("https://127.0.0.1:") && url.contains("/s/") && link["places"][0]["qr"]["path"].as_str().unwrap().starts_with("M0 0h7"), "{link}");
+    let listed = a.state()["host"]["links"].clone();
+    assert_eq!((&listed[0]["path"], &listed[0]["isTaking"], &listed[0]["minutesLeft"]), (&json!("d"), &json!(true), &json!(10)));
+    assert!(!listed.to_string().contains(url.rsplit('/').next().unwrap()), "the secret is in the list");
+    a.post("/api/unshare", json!({ "id": link["id"] }));
+    assert_eq!(count(&a.state()["host"]["links"]), 0);
+    a.post("/api/settings", json!({ "lan": false }));
+    a.wait("restarts", || {
+        a.call("POST", "/api/share", json!({ "path": "", "what": "get", "minutes": 10 })).1["error"].as_str().is_some_and(|e| e.contains("allowed to connect"))
+    });
+    a.stop();
 }

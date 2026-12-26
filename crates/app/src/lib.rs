@@ -6,6 +6,7 @@ mod core;
 mod log;
 mod panel;
 mod remote;
+mod share;
 mod state;
 #[cfg(test)]
 mod tests;

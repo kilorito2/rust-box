@@ -62,10 +62,15 @@ impl From<anyhow::Error> for Fail {
 
 impl Fail {
     pub fn into_response(self, head: &Parts) -> Response<Body> {
+        self.about(head, head.uri.path())
+    }
+
+    /// The same, for an address that can't be written to the log as it is.
+    pub fn about(self, head: &Parts, route: &str) -> Response<Body> {
         let (status, code, message) = match self {
             Self::Known(status, code, message) => (status, code, message),
             Self::Internal(err) => {
-                tracing::error!(method = %head.method, route = head.uri.path(), err = format!("{err:#}"), "internal error");
+                tracing::error!(method = %head.method, route, err = format!("{err:#}"), "internal error");
                 (StatusCode::INTERNAL_SERVER_ERROR, code::INTERNAL, "internal server error".into())
             }
         };

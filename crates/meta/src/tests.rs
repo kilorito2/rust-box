@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::{panic, thread};
 
 use rusqlite::types::Type;
-use rustbox_api::Entry;
+use rustbox_api::{Entry, Totals};
 use rustbox_testutil::dir;
 
 use super::*;
@@ -410,4 +410,106 @@ fn only_devices_with_the_key() {
     s.add_invite("secret", HOUR).unwrap();
     assert!(matches!(s.redeem("secret", "pc2", "mine"), Err(Error::NeedsKey)));
     assert_eq!(s.redeem("secret", "pc2", "key").unwrap().0.name, "pc2", "the failed attempts used the code up");
+}
+
+/// Every live path with its content, to compare moments.
+fn picture(s: &Store) -> String {
+    let all = s.search("", 100).unwrap().files;
+    all.iter().map(|e| format!("{}={}", e.path, if e.is_dir { "/" } else { &e.sha256[..1] })).collect::<Vec<_>>().join(" ")
+}
+
+#[test]
+fn going_back_and_undoing_it() {
+    let dir = dir();
+    let s = open(&dir);
+    for (path, c) in [("a", "a"), ("Docs/b", "b"), ("Docs/c", "c"), ("swap", "d")] {
+        s.put(&w(path, 0, c, "pc")).unwrap();
+    }
+    let then = picture(&s);
+    let to = s.moment(&Span::default(), 0, 1).unwrap().upto;
+    s.put(&w("a", 1, "e", "pc")).unwrap();
+    s.delete("Docs/b", 1, "pc").unwrap();
+    s.put(&w("Docs/new/x", 0, "f", "pc")).unwrap();
+    s.delete("swap", 1, "pc").unwrap();
+    s.put(&w("swap/inside", 0, "g", "pc")).unwrap(); // a folder where a file was
+    s.put(&w("a", 2, "a", "pc")).unwrap(); // and this one is already as it was
+    s.put(&w("Docs/c", 1, "h", "pc")).unwrap();
+    let after = picture(&s);
+
+    let span = Span { to, ..Span::default() };
+    let first = s.moment(&span, 0, 2).unwrap();
+    assert_eq!(first.totals, Totals { recovered: 2, reverted: 1, removed: 2, ..Totals::default() });
+    let (mut seen, mut page) = (0, first.clone());
+    loop {
+        seen += page.differences.len();
+        if !page.has_more {
+            break;
+        }
+        page = s.moment(&Span { upto: first.upto, ..span.clone() }, page.differences.last().unwrap().now.seq, 2).unwrap();
+    }
+    assert_eq!(seen, 6, "with the new folder");
+
+    let done = s.go_back(&Span { upto: first.upto, ..span }, "pc", |_| true).unwrap();
+    assert_eq!((picture(&s), &done.totals), (then.clone(), &first.totals));
+    assert_eq!(s.get("Docs/b").unwrap().version, 3, "it's one more version");
+    let undone = s.go_back(&Span { to: done.before, upto: done.after, folder: String::new() }, "pc", |_| true).unwrap();
+    assert_eq!(picture(&s), after);
+    s.go_back(&Span { to: undone.before, upto: undone.after, folder: String::new() }, "pc", |_| true).unwrap();
+    assert_eq!(picture(&s), then, "and once more");
+}
+
+#[test]
+fn going_back_only_in_a_folder_and_not_past_newer_changes() {
+    let dir = dir();
+    let s = open(&dir);
+    s.put(&w("a/x", 0, "a", "pc")).unwrap();
+    s.put(&w("a b/x", 0, "a", "pc")).unwrap(); // sorts next to the folder
+    let to = s.moment(&Span::default(), 0, 1).unwrap().upto;
+    for path in ["a/x", "a b/x"] {
+        s.put(&w(path, 1, "b", "pc")).unwrap();
+    }
+    s.put(&w("a/n/1", 0, "c", "pc")).unwrap();
+    let upto = s.moment(&Span::default(), 0, 1).unwrap().upto;
+    s.put(&w("a/n/2", 0, "d", "pc")).unwrap(); // after the person looked
+    let done = s.go_back(&Span { to, upto, folder: "A".into() }, "pc", |_| true).unwrap();
+    assert_eq!(done.totals, Totals { reverted: 1, removed: 1, kept: 1, ..Totals::default() });
+    assert_eq!(picture(&s), "a=/ a b=/ a b/x=b a/n=/ a/n/2=d a/x=a");
+}
+
+/// Not knowing what there was isn't the same as knowing there was nothing: a live file
+/// must not be deleted for that.
+#[test]
+fn going_back_past_what_is_kept_deletes_nothing() {
+    let dir = dir();
+    let mut s = open(&dir);
+    let start = OffsetDateTime::UNIX_EPOCH + 100 * HOUR;
+    let clock = stop_clock(&mut s, start);
+    for path in ["changed", "emptied"] {
+        s.put(&w(path, 0, "a", "pc")).unwrap();
+    }
+    s.put(&w("deleted", 0, "z", "pc")).unwrap();
+    advance(&clock, HOUR);
+    for path in ["changed", "emptied"] {
+        s.put(&w(path, 1, "b", "pc")).unwrap();
+    }
+    s.delete("deleted", 1, "pc").unwrap();
+    s.delete("emptied", 2, "pc").unwrap();
+    s.empty_trash("emptied").unwrap();
+    advance(&clock, HOUR);
+    s.put(&w("emptied", 3, "c", "pc")).unwrap();
+    advance(&clock, HOUR);
+    s.purge_older(start + 2 * HOUR).unwrap();
+
+    let before = picture(&s);
+    let to = s.point(start).unwrap();
+    let seen = s.moment(&Span { to, ..Span::default() }, 0, 10).unwrap();
+    let done = s.go_back(&Span { to, upto: seen.upto, folder: String::new() }, "pc", |_| true).unwrap();
+    assert_eq!((done.totals.lost, picture(&s)), (3, before), "{:?}", done.totals);
+    assert_eq!(seen.totals, done.totals);
+
+    // Without its content, a version isn't put back either.
+    let to = s.moment(&Span::default(), 0, 1).unwrap().upto;
+    s.put(&w("changed", 2, "d", "pc")).unwrap();
+    let done = s.go_back(&Span { to, upto: i64::MAX, folder: String::new() }, "pc", |_| false).unwrap();
+    assert_eq!((done.totals.lost, s.get("changed").unwrap().version), (1, 3));
 }

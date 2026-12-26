@@ -14,6 +14,7 @@ use rustbox_vault::Cutter;
 use tokio_util::sync::CancellationToken;
 
 use crate::Error;
+use crate::brake::{Answer, Brake, Held, Loss};
 use crate::decide::{Action, Base, DIR_HASH, Remote as Seen, decide};
 use crate::fault::Fault;
 use crate::files::{Folder, STATE_FILE, Staged, base_name, inside, now, parent};
@@ -69,6 +70,8 @@ pub struct Core {
     /// How long the last quick one took.
     quick: Duration,
     quiet: Duration,
+    /// `None` if nobody could answer.
+    brake: Option<Brake>,
     shared: Arc<Shared>,
     pub folder: Arc<Folder>,
 }
@@ -130,6 +133,8 @@ pub struct Plan {
     pub later: usize,
     /// How long walking the folder and comparing takes.
     pub took: Duration,
+    /// None of it may be done until somebody answers.
+    pub held: Option<Held>,
 }
 
 /// What to do after a page of changes.
@@ -160,12 +165,14 @@ fn read(folder: &Arc<Folder>, f: &Found, cutter: Option<&Cutter>, stop: &Cancell
 }
 
 impl Core {
-    pub fn new(state: State, folder: Arc<Folder>, quiet: Duration, shared: Arc<Shared>) -> Core {
+    pub fn new(state: State, folder: Arc<Folder>, quiet: Duration, brake: bool, shared: Arc<Shared>) -> Result<Core, Fault> {
+        let brake = if brake { Some(Brake::new(state.is_held()?)) } else { None };
         let (entries, known, hashes) = (HashMap::new(), HashSet::new(), HashMap::new());
         let (dirs, trashed) = (HashMap::new(), HashMap::new());
         // The first replacement checks the limit.
         let replaced = TRIM_AFTER;
-        Core { state, entries, known, cursor: 0, hashes, dirs, trashed, replaced, thorough: None, quick: Duration::ZERO, quiet, shared, folder }
+        let (thorough, quick) = (None, Duration::ZERO);
+        Ok(Core { state, entries, known, cursor: 0, hashes, dirs, trashed, replaced, thorough, quick, quiet, brake, shared, folder })
     }
 
     pub fn cursor(&self) -> i64 {
@@ -348,6 +355,7 @@ impl Core {
                 tasks.push(Task { action, path, local, remote: entry.cloned(), synced, key });
             }
         }
+        let held = self.weigh(&mut tasks, &mut again, later)?;
         // When deleting, what's inside goes before the folder.
         let backwards = |t: &Task| matches!(t.action, Action::DeleteRemote | Action::TrashLocal);
         tasks.sort_by(|a, b| {
@@ -358,7 +366,72 @@ impl Core {
         if self.thorough.is_none_or(|(at, _)| at < start) {
             self.quick = walked + began.elapsed();
         }
-        Ok(Plan { tasks, again, later, took: self.quick })
+        Ok(Plan { tasks, again, later, took: self.quick, held })
+    }
+
+    /// Looks at how much the other devices would lose, and stops if it's too much.
+    fn weigh(&mut self, tasks: &mut Vec<Task>, again: &mut bool, later: usize) -> Result<Option<Held>, Fault> {
+        // It has to be about everything, not only about what was read so far.
+        let answer = if later == 0 { self.shared.take_answer() } else { None };
+        let Some(brake) = &mut self.brake else { return Ok(None) };
+        let was_stopped = brake.stopped;
+        if let Some(answer) = answer.filter(|_| was_stopped) {
+            brake.answer(answer);
+            if answer == Answer::Undo {
+                self.state.set_held(false)?;
+                self.undo(tasks)?;
+                tasks.clear();
+                *again = true;
+                return Ok(None);
+            }
+        }
+        let overwrites = |t: &Task| {
+            t.action == Action::Upload && t.remote.as_ref().is_some_and(|r| !r.deleted && !r.is_dir && t.local.as_ref().is_some_and(|l| l.hash != r.sha256))
+        };
+        let deletes = |t: &Task| t.action == Action::DeleteRemote && t.remote.as_ref().is_some_and(|r| !r.is_dir);
+        // What was moved is still here under another name.
+        let mut here: HashSet<&str> = HashSet::new();
+        if tasks.iter().any(deletes) {
+            let deleted: HashSet<&str> = tasks.iter().filter(|t| deletes(t)).map(|t| t.key.as_str()).collect();
+            here.extend(self.state.files.iter().filter(|(key, _)| !deleted.contains(key.as_str())).map(|(_, r)| r.base.hash.as_str()));
+            here.extend(self.hashes.values().map(|c| c.hash.as_str()));
+        }
+        let lost = |t: &Task| overwrites(t) || (deletes(t) && t.remote.as_ref().is_some_and(|r| !here.contains(r.sha256.as_str())));
+        let losses: Vec<Loss> =
+            tasks.iter().filter(|t| lost(t)).map(|t| Loss { key: &t.key, path: &t.path, deleted: t.action == Action::DeleteRemote }).collect();
+        if later > 0 && !losses.is_empty() && !was_stopped {
+            // Among what wasn't read yet there may be what seems to be missing: until that's
+            // known, nothing is taken away from the others.
+            drop(losses);
+            tasks.retain(|t| !overwrites(t) && t.action != Action::DeleteRemote);
+            *again = true;
+            return Ok(None);
+        }
+        let total = self.state.files.values().filter(|r| r.base.hash != DIR_HASH).count();
+        let held = brake.check(&losses, total, self.cursor, Instant::now());
+        if brake.stopped != was_stopped {
+            self.state.set_held(brake.stopped)?;
+        }
+        if let Some(held) = held.as_ref().filter(|_| !was_stopped) {
+            tracing::warn!(changed = held.changed, deleted = held.deleted, sent = held.sent, "too much changed at once: waiting for an answer");
+        }
+        Ok(held)
+    }
+
+    /// Leaves things as if what is here had never been changed: the next cycle brings the
+    /// files back. The ones that were changed go to the trash.
+    fn undo(&mut self, tasks: &[Task]) -> Result<(), Fault> {
+        for t in tasks {
+            let Some(remote) = t.remote.as_ref().filter(|r| !r.deleted) else { continue };
+            match (&t.local, t.action) {
+                (None, Action::DeleteRemote) => {}
+                (Some(l), Action::Upload) if !l.found.is_dir && !remote.is_dir => drop(self.folder.to_trash(&l.found.path)?),
+                _ => continue,
+            }
+            self.hashes.remove(&t.key);
+            self.state.forget(&t.key)?;
+        }
+        Ok(())
     }
 
     /// Returns a file's hash, which was found out before if size and time haven't changed.

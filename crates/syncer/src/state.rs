@@ -79,6 +79,16 @@ impl State {
         Ok(())
     }
 
+    /// Whether the last time it stopped to ask before sending, and nobody answered.
+    pub fn is_held(&self) -> rusqlite::Result<bool> {
+        self.db.query_row("SELECT EXISTS (SELECT 1 FROM settings WHERE name='held')", [], |r| r.get(0))
+    }
+
+    pub fn set_held(&mut self, on: bool) -> rusqlite::Result<()> {
+        let sql = if on { "INSERT OR REPLACE INTO settings VALUES ('held', '1')" } else { "DELETE FROM settings WHERE name='held'" };
+        self.db.execute(sql, []).map(drop)
+    }
+
     pub fn forget(&mut self, key: &str) -> rusqlite::Result<()> {
         self.db.prepare_cached("DELETE FROM files WHERE key=?")?.execute([key])?;
         self.files.remove(key);

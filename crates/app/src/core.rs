@@ -12,7 +12,7 @@ use std::{fs, io};
 use anyhow::{Context, anyhow, bail};
 use rustbox_host::{Host, NeedsRecovery};
 use rustbox_link::{Changed, Client, Paired};
-use rustbox_syncer::{Error as SyncError, Handle, Phase, Syncer, View};
+use rustbox_syncer::{Answer, Error as SyncError, Handle, Phase, Syncer, View};
 use rustbox_vault::Key;
 use serde_json::Value;
 use tokio::sync::{Notify, OwnedMutexGuard, OwnedRwLockReadGuard, RwLock};
@@ -63,7 +63,7 @@ pub struct Running {
     pub view: Option<View>,
     wake: Notify,
     /// Reading it keeps the server from being closed meanwhile.
-    host: Arc<RwLock<Option<Host>>>,
+    pub host: Arc<RwLock<Option<Host>>>,
     pub now: Mutex<Now>,
     /// Avoids querying the server on every panel refresh.
     pub summary: Mutex<Option<(Instant, Option<Value>)>>,
@@ -133,6 +133,7 @@ impl Running {
 #[derive(Default)]
 pub struct Settings {
     pub keep_days: Option<i64>,
+    pub never_hold: Option<bool>,
     pub lan: Option<bool>,
     pub public_host: Option<String>,
     pub autostart: Option<bool>,
@@ -355,6 +356,7 @@ impl Core {
         let mut options = rustbox_syncer::Config::new(cfg.dir.clone().into(), client, cfg.link.token.clone(), cfg.link.name.clone());
         options.must_exist = !cfg.fresh;
         options.trash_days = cfg.days();
+        options.brake = !cfg.never_hold;
         options.vault = vault;
         options.nearby = cfg.role == Role::Host;
         let mut syncer = match guard(Syncer::open(options)).await {
@@ -522,6 +524,13 @@ impl Core {
         }
     }
 
+    /// Says what to do with a large change that is waiting for an answer.
+    pub fn answer(&self, answer: Answer) -> anyhow::Result<()> {
+        let sync = self.running().and_then(|run| lock(&run.now).sync.clone());
+        sync.filter(|sync| sync.status().held.is_some()).context("nothing is waiting for an answer anymore")?.answer(answer);
+        Ok(())
+    }
+
     /// Changes the settings.
     pub async fn apply(self: Arc<Self>, s: Settings) -> anyhow::Result<()> {
         let _turn = self.setup.lock().await;
@@ -539,6 +548,7 @@ impl Core {
             }
             core.update(|c| {
                 c.keep_days = s.keep_days.unwrap_or(c.keep_days);
+                c.never_hold = s.never_hold.unwrap_or(c.never_hold);
                 c.lan = s.lan.unwrap_or(c.lan);
                 c.key_saved = s.key_saved.unwrap_or(c.key_saved);
                 if let Some(host) = s.public_host {
@@ -548,7 +558,7 @@ impl Core {
         })
         .await?;
         let now = self.config();
-        if (now.lan, now.keep_days) != (old.lan, old.keep_days) {
+        if (now.lan, now.keep_days, now.never_hold) != (old.lan, old.keep_days, old.never_hold) {
             self.stop().await;
             self.start();
         }
@@ -556,7 +566,7 @@ impl Core {
     }
 
     /// The open server, which doesn't close while the result is held.
-    async fn need_host(&self) -> anyhow::Result<(Arc<Running>, OwnedRwLockReadGuard<Option<Host>, Host>)> {
+    pub async fn need_host(&self) -> anyhow::Result<(Arc<Running>, OwnedRwLockReadGuard<Option<Host>, Host>)> {
         if let Some(run) = self.running() {
             let host = run.host.clone().read_owned().await;
             if let Ok(host) = OwnedRwLockReadGuard::try_map(host, Option::as_ref) {
@@ -609,6 +619,14 @@ impl Core {
         saved
     }
 
+    /// Where the others can find this device, the most likely first.
+    pub async fn addresses(&self) -> anyhow::Result<Vec<String>> {
+        if !self.lan_host.is_empty() {
+            return Ok(vec![self.lan_host.clone()]);
+        }
+        Ok(blocking(|| Ok(rustbox_link::local_ips())).await?.iter().take(6).map(ToString::to_string).collect())
+    }
+
     /// Generates a code to link another device.
     pub async fn invite(self: Arc<Self>) -> anyhow::Result<String> {
         if let Some(view) = self.view() {
@@ -620,11 +638,7 @@ impl Core {
         if !cfg.lan {
             bail!("other devices have to be allowed to connect first");
         }
-        let ips = if self.lan_host.is_empty() {
-            blocking(|| Ok(rustbox_link::local_ips())).await?.iter().take(6).map(ToString::to_string).collect()
-        } else {
-            vec![self.lan_host.clone()]
-        };
+        let ips = self.addresses().await?;
         let extra = Some(cfg.public_host).filter(|h| !h.is_empty());
         host.invite(&ips, extra.as_slice()).await
     }

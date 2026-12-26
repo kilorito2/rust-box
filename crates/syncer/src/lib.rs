@@ -1,5 +1,6 @@
 //! Keeps a local folder identical to the server's.
 
+mod brake;
 mod core;
 mod decide;
 mod fault;
@@ -33,6 +34,7 @@ use tokio::sync::oneshot;
 use tokio::task::spawn_blocking;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+pub use crate::brake::{Answer, Held};
 use crate::core::Core;
 use crate::fault::Fault;
 use crate::files::{Folder, STATE_FILE};
@@ -65,13 +67,16 @@ pub struct Config {
     pub quiet: Duration,
     /// Days to keep the local trash; 0 = forever.
     pub trash_days: u32,
+    /// Asks before sending the deletion or the change of a large part of the folder. It
+    /// needs somebody who can answer, with [`Handle::answer`].
+    pub brake: bool,
 }
 
 impl Config {
     /// The usual options.
     pub fn new(dir: PathBuf, client: Client, token: String, name: String) -> Config {
         let (poll, rescan, quiet) = (Duration::from_secs(2), Duration::from_secs(30), Duration::from_millis(500));
-        Config { dir, client, token, name, vault: None, nearby: false, must_exist: false, poll, rescan, quiet, trash_days: 0 }
+        Config { dir, client, token, name, vault: None, nearby: false, must_exist: false, poll, rescan, quiet, trash_days: 0, brake: false }
     }
 }
 
@@ -100,6 +105,8 @@ pub enum Phase {
     /// The server can't be reached.
     Offline,
     Unlinked,
+    /// Too much changed at once: nothing is sent until somebody says what to do.
+    Held,
     /// The folder can't be worked with.
     Error,
 }
@@ -123,6 +130,8 @@ pub struct Status {
     pub current: String,
     pub problems: Vec<Problem>,
     pub error: String,
+    /// With [`Phase::Held`], what it's about.
+    pub held: Option<Held>,
     /// Last time everything was up to date.
     #[serde(with = "time::serde::rfc3339::option")]
     pub last_ok: Option<OffsetDateTime>,
@@ -137,6 +146,11 @@ pub struct Handle {
 impl Handle {
     pub fn status(&self) -> Status {
         self.shared.status()
+    }
+
+    /// Says what to do with what is being held.
+    pub fn answer(&self, answer: Answer) {
+        self.shared.answer(answer);
     }
 
     /// Asks for a full cycle as soon as possible.
@@ -173,13 +187,13 @@ impl Syncer {
     }
 
     fn open_now(cfg: Config) -> Result<Syncer, Fault> {
-        let Config { dir, client, token, name, vault, nearby, must_exist, poll, rescan, quiet, trash_days } = cfg;
+        let Config { dir, client, token, name, vault, nearby, must_exist, poll, rescan, quiet, trash_days, brake } = cfg;
         let (folder, gone) = Folder::open(&dir, name, must_exist)?;
         let folder = Arc::new(folder);
         let state = State::open(&dir.join(STATE_FILE))?;
         folder.clean_temp();
         let shared = Arc::new(Shared::default());
-        let core = Arc::new(Mutex::new(Core::new(state, folder.clone(), quiet, shared.clone())));
+        let core = Arc::new(Mutex::new(Core::new(state, folder.clone(), quiet, brake, shared.clone())?));
         let remote = Remote::new(client, token, vault.map(|key| Arc::new(Vault::new(key))), nearby);
         Ok(Syncer { dir, poll, rescan, trash_days, core, folder, remote, shared, gone })
     }

@@ -1,6 +1,7 @@
 //! What is stored where the files are encrypted end to end, for the interface. The server
 //! can't put these answers together, because it doesn't know what it has.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry as Slot;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use http_body_util::BodyExt;
 use hyper::Method;
 use hyper::header::HeaderMap;
 use rustbox_api::parts::{MAX_ASK, MAX_CHUNK};
-use rustbox_api::{Changes, Entry, FileList, Fingerprint, Invite, InviteRequest, Status, code, header, key, route};
+use rustbox_api::{Changes, Difference, Entry, FileList, Fingerprint, Invite, InviteRequest, Moment, Rewound, Status, Totals, code, header, key, route};
 use rustbox_link::{Body, Client, body};
 use rustbox_vault::{Key, Name, Vault};
 use serde::Deserialize;
@@ -189,14 +190,20 @@ impl View {
         // New mtime: restoring is a change made today, and programs notice it that way.
         let mtime = OffsetDateTime::now_utc().unix_timestamp_nanos().try_into().unwrap_or(0);
         let file = Cached { found: Found { path: old.path.clone(), is_dir: false, size: old.size, mtime }, hash: old.sha256.clone(), cuts: None };
-        match self.remote.put(base, &file).await {
+        self.write(base, &file).await
+    }
+
+    /// Writes a version, bringing back the folders it's in if they were deleted.
+    async fn write(&self, base: i64, file: &Cached) -> Result<Entry, Fault> {
+        match self.remote.put(base, file).await {
             Err(e) if e.has_code(code::FOLDER_MISSING) => {}
             result => return result,
         }
+        let path = &file.found.path;
         let mut catalog = self.catalog.lock().await;
         self.update(&mut catalog).await?;
-        for (i, _) in old.path.match_indices('/') {
-            let folder = &old.path[..i];
+        for (i, _) in path.match_indices('/') {
+            let folder = &path[..i];
             let base = match catalog.entries.entry(key(folder)) {
                 Slot::Occupied(e) if !e.get().deleted => continue,
                 Slot::Occupied(e) => e.get().version,
@@ -206,7 +213,96 @@ impl View {
             self.remote.put(base, &Cached { found, hash: DIR_HASH.into(), cuts: None }).await?;
         }
         drop(catalog);
-        self.remote.put(base, &file).await
+        self.remote.put(base, file).await
+    }
+
+    /// A page of what isn't as it was at some moment. `params` are those of
+    /// [`route::MOMENT`], with the folder as people see it.
+    pub async fn moment(&self, params: &[(&str, &str)]) -> anyhow::Result<Moment> {
+        self.moment_now(params).await.map_err(explain)
+    }
+
+    async fn moment_now(&self, params: &[(&str, &str)]) -> Result<Moment, Fault> {
+        let folder = params.iter().find(|(name, _)| *name == "folder").map_or("", |(_, v)| *v);
+        let at = if folder.is_empty() { String::new() } else { self.remote.at(folder)? };
+        let params: Vec<_> = params.iter().map(|(name, v)| (*name, if *name == "folder" { at.as_str() } else { *v })).collect();
+        let mut moment: Moment = self.ask(Method::GET, route::MOMENT, &params, Vec::new()).await?;
+        let within = |e: &Entry| folder.is_empty() || key(&e.path) == key(folder) || key(&e.path).starts_with(&format!("{}/", key(folder)));
+        let open = |d: Difference| {
+            let d = Difference { now: self.remote.open(d.now)?, was: d.was.map(|w| self.remote.open(w)).transpose()?, lost: d.lost };
+            let same = d.was.as_ref().is_none_or(|w| key(&w.path) == key(&d.now.path));
+            if same && within(&d.now) { Ok(d) } else { Err(altered()) }
+        };
+        moment.differences = moment.differences.into_iter().map(open).collect::<Result<_, _>>()?;
+        Ok(moment)
+    }
+
+    /// Puts everything back as it was. The server can't do it on its own, so here it isn't
+    /// all at once: if it's cut, asking again goes on with what is left.
+    pub async fn go_back(&self, to: i64, upto: i64, folder: &str) -> anyhow::Result<Rewound> {
+        self.go_back_now(to, upto, folder).await.map_err(explain)
+    }
+
+    async fn go_back_now(&self, to: i64, upto: i64, folder: &str) -> Result<Rewound, Fault> {
+        let (to, upto) = (to.to_string(), upto.to_string());
+        let (mut all, mut after) = (Vec::new(), 0);
+        loop {
+            let from = after.to_string();
+            let page = self.moment_now(&[("to", &to), ("upto", &upto), ("folder", folder), ("after", &from)]).await?;
+            let last = page.differences.last().map_or(0, |d| d.now.seq);
+            all.extend(page.differences);
+            if !page.has_more {
+                break;
+            }
+            if last <= after {
+                return Err(altered()); // it would never end
+            }
+            after = last;
+        }
+        let latest = || async { Ok::<_, Fault>(self.moment_now(&[("to", "0"), ("after", &i64::MAX.to_string())]).await?.upto) };
+        let before = latest().await?;
+        let mut totals = Totals::default();
+        all.retain(|d| {
+            if d.lost {
+                totals.count(d);
+            }
+            !d.lost
+        });
+        // First goes what makes room, from the inside out.
+        all.sort_by_cached_key(|d| (d.now.is_dir, Reverse(key(&d.now.path))));
+        let mut versions = HashMap::new();
+        for d in &all {
+            let mut version = d.now.version;
+            if !d.now.deleted && d.was.as_ref().is_none_or(|w| w.is_dir != d.now.is_dir) {
+                match self.remote.delete(&d.now).await {
+                    Ok(e) => {
+                        version = e.version;
+                        if d.was.is_none() {
+                            totals.count(d);
+                        }
+                    }
+                    Err(e) if e.has_code(code::PATH_COLLISION) || e.has_code(code::VERSION_CONFLICT) => totals.kept += 1,
+                    Err(e) => return Err(e),
+                }
+            }
+            versions.insert(key(&d.now.path), version);
+        }
+        all.sort_by_cached_key(|d| (!d.was.as_ref().is_some_and(|w| w.is_dir), key(&d.now.path)));
+        for d in &all {
+            let Some(was) = &d.was else { continue };
+            let base = versions.get(&key(&was.path)).copied().unwrap_or(0);
+            let found = Found { path: was.path.clone(), is_dir: was.is_dir, size: was.size, mtime: was.mtime.saturating_mul(1_000_000) };
+            let hash = if was.is_dir { DIR_HASH.into() } else { was.sha256.clone() };
+            match self.write(base, &Cached { found, hash, cuts: None }).await {
+                Ok(_) => totals.count(d),
+                // A folder may have come back with what is inside.
+                Err(e) if e.has_code(code::VERSION_CONFLICT) && was.is_dir => {}
+                Err(e) if e.has_code(code::PATH_COLLISION) || e.has_code(code::VERSION_CONFLICT) => totals.kept += 1,
+                Err(e) if e.has_code(code::CONTENT_MISSING) => totals.lost += 1,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Rewound { before, after: latest().await?, totals })
     }
 
     /// Permanently removes a deleted file, or all of them if `path` is "". Returns how much

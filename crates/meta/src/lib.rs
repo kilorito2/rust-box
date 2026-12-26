@@ -3,11 +3,13 @@
 
 mod devices;
 mod files;
+mod moment;
 mod purge;
 #[cfg(test)]
 mod tests;
 
 pub use files::Write;
+pub use moment::Span;
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
