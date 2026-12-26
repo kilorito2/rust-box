@@ -767,7 +767,7 @@ function devicesView() {
         manages() && d.name !== state.device && button("Unlink", () => confirmBox(`Unlink ${d.name}`,
           "It stops syncing right away. The files it already has stay on that device" + (vault ? ", and so does their key." : "."), "Unlink", async () => { await post("/api/devices/remove", { id: d.id }); notice(`${d.name} was unlinked.`); await refresh(); }), "plain danger"))))
       : h("p", { class: "empty" }, "Can't reach the device that stores the files."),
-    host && [h("h2", {}, "Phones"), h("p", {}, "A phone doesn't need Rust Box: it opens a link by scanning a code."),
+    host && [h("h2", {}, "Phones"), h("p", {}, "Any phone can open a link by scanning a code, without installing anything."),
       h("div", { class: "actions" }, button("Receive photos or files", () => phoneBox("", true)), button("Open my files on a phone", () => phoneBox("", false)))],
     linksBox(),
   ];
@@ -871,6 +871,7 @@ function drawSide(force = false) {
   sideShown = key;
   document.getElementById("sections").replaceChildren(...sections.map(([id, name]) =>
     h("a", { href: "#" + id, title: name, ...(id === view && { "aria-current": "page" }) }, icon(id), h("span", {}, name))));
+  document.querySelector("#sections [aria-current]")?.scrollIntoView({ block: "nearest", inline: "nearest" }); // in a narrow window they don't all fit
   document.getElementById("machines").replaceChildren(...(list.length ? [h("p", { class: "group" }, "Your devices"), h("ul", {}, list.map((d) => {
     const on = d.isConnected || d.name === state.device;
     return h("li", { title: `${d.name}, ${seen(d)}` }, dot(d.name, on), h("span", {}, d.name), h("small", {}, d.name === state.device ? "this one" : on ? "" : "away"));

@@ -240,7 +240,7 @@ td.path { overflow-wrap: anywhere; min-width: 190px; width: 60%; }
 td.event { color: var(--soft); }
 td.event strong { font-weight: 500; color: var(--ink); }
 td.path .icon { width: 18px; height: 18px; margin-right: 11px; vertical-align: -4px; }
-td.path button { display: inline; text-align: left; overflow-wrap: anywhere; font-weight: 400; padding: 0; border: 0; background: none; }
+td.path button { display: inline; text-align: left; overflow-wrap: anywhere; font-weight: 400; padding: 5px 0; border: 0; background: none; }
 td.path button:hover { text-decoration: underline; }
 td.folder button { font-weight: 600; }
 .num, .date { white-space: nowrap; font: 350 .85rem var(--mono); color: var(--soft); }
@@ -298,6 +298,13 @@ dialog .actions { margin-bottom: 0; justify-content: flex-end; }
   .days small { font-size: 9px; }
   .when .or { margin-left: 0; flex-wrap: wrap; }
   th, td { padding: 11px 14px; }
+}
+/* The buttons of each row have to fit too. */
+@media (max-width: 480px) {
+  th, td { padding: 11px 8px; }
+  :is(th, td):first-child { padding-left: 14px; }
+  :is(th, td):last-child { padding-right: 14px; }
+  td.path { min-width: 0; width: 100%; }
 }
 @media (prefers-reduced-motion: no-preference) {
   button, #sections a, #side { transition: background-color .15s, border-color .15s, color .15s; }

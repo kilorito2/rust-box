@@ -235,7 +235,7 @@ It's written in Rust, with plain HTML, CSS and JavaScript for the panel. You nee
 | `./scripts/build.ps1` | builds `dist/` for this system, as in a release |
 | `./scripts/android.ps1` | builds `dist/RustBox.apk`. It needs the Android SDK with an NDK, and a JDK, but not Gradle |
 
-To release, set the version in `Cargo.toml` and push a tag like `v0.13.0`: GitHub Actions tests, builds and leaves a draft with the text from `.github/NOTES.md`. `0.x` versions are marked as pre-releases.
+To release, set the version in `Cargo.toml` and push a tag like `v0.14.0`: GitHub Actions tests, builds and leaves a draft with the text from `.github/NOTES.md`. `0.x` versions are marked as pre-releases.
 
 <details>
 <summary><b>How the code is organized</b></summary>

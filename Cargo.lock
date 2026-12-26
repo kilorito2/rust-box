@@ -1339,7 +1339,7 @@ dependencies = [
 
 [[package]]
 name = "rust-box"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "ctrlc",
@@ -1359,7 +1359,7 @@ dependencies = [
 
 [[package]]
 name = "rust-box-client"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "rustbox-api",
@@ -1379,7 +1379,7 @@ dependencies = [
 
 [[package]]
 name = "rust-box-server"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "rustbox-flags",
@@ -1392,7 +1392,7 @@ dependencies = [
 
 [[package]]
 name = "rustbox-api"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "data-encoding",
  "form_urlencoded",
@@ -1406,7 +1406,7 @@ dependencies = [
 
 [[package]]
 name = "rustbox-app"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1436,7 +1436,7 @@ dependencies = [
 
 [[package]]
 name = "rustbox-desktop"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "fs4",
@@ -1449,15 +1449,15 @@ dependencies = [
 
 [[package]]
 name = "rustbox-flags"
-version = "0.13.0"
+version = "0.14.0"
 
 [[package]]
 name = "rustbox-flush"
-version = "0.13.0"
+version = "0.14.0"
 
 [[package]]
 name = "rustbox-host"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1485,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "rustbox-link"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1513,7 +1513,7 @@ dependencies = [
 
 [[package]]
 name = "rustbox-lock"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "fs4",
  "rustbox-testutil",
@@ -1522,11 +1522,11 @@ dependencies = [
 
 [[package]]
 name = "rustbox-logo"
-version = "0.13.0"
+version = "0.14.0"
 
 [[package]]
 name = "rustbox-meta"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "data-encoding",
@@ -1542,7 +1542,7 @@ dependencies = [
 
 [[package]]
 name = "rustbox-phone"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "jni 0.21.1",
@@ -1561,7 +1561,7 @@ dependencies = [
 
 [[package]]
 name = "rustbox-server"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1584,7 +1584,7 @@ dependencies = [
 
 [[package]]
 name = "rustbox-storage"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "data-encoding",
@@ -1601,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "rustbox-stress"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "rand",
@@ -1612,7 +1612,7 @@ dependencies = [
 
 [[package]]
 name = "rustbox-syncer"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1646,11 +1646,11 @@ dependencies = [
 
 [[package]]
 name = "rustbox-testutil"
-version = "0.13.0"
+version = "0.14.0"
 
 [[package]]
 name = "rustbox-update"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1671,7 +1671,7 @@ dependencies = [
 
 [[package]]
 name = "rustbox-vault"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
