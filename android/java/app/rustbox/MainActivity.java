@@ -106,6 +106,7 @@ public final class MainActivity extends Activity {
         android.content.pm.PackageInfo browser = WebView.getCurrentWebViewPackage();
         if (browser != null && major(browser.versionName) < OLDEST_BROWSER) {
             all.addView(tooOld(browser.packageName));
+            bars((getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK) != Configuration.UI_MODE_NIGHT_YES);
             return;
         }
         web.loadUrl(HOME);
