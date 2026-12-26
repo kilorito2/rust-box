@@ -83,3 +83,20 @@ jobs:
         run: |
           cargo build --release --locked -p rust-box-server
           cargo run --release --locked -p rustbox-stress -- -exe dist/RustBox.exe -server target/release/rust-box-server.exe -files 1000 -seconds 60
+
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/cache@v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: android-${{ hashFiles('Cargo.lock') }}
+          restore-keys: android-
+      - run: rustup toolchain install; rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+      - name: Build the app, signed with a key for testing
+        shell: pwsh
+        run: ./scripts/android.ps1

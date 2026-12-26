@@ -15,6 +15,7 @@ try {
     $programs = @{
         'x86_64-pc-windows-msvc' = @('rust-box'); 'aarch64-pc-windows-msvc' = @('rust-box')
         'x86_64-unknown-linux-musl' = @('rust-box-server', 'rust-box-client'); 'aarch64-unknown-linux-musl' = @('rust-box-server', 'rust-box-client')
+        'aarch64-linux-android' = @('rustbox-phone'); 'armv7-linux-androideabi' = @('rustbox-phone'); 'x86_64-linux-android' = @('rustbox-phone')
     }
     $used = foreach ($target in $programs.Keys) {
         foreach ($program in $programs[$target]) {

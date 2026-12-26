@@ -175,13 +175,14 @@ async fn changes_while_uploading_in_parts() {
         let path = a.full("big.bin");
         let last = noise(20 * MB);
         let (new, dst) = (last.clone(), path.clone());
-        a.remote.stall = Duration::from_secs(2);
+        let usual = std::mem::replace(&mut a.remote.stall, Duration::from_secs(2));
         let changing = async {
             arrived.recv().await.unwrap();
             fs::write(&dst, &new).unwrap();
         };
         let _ = tokio::join!(a.cycle(), changing);
         c.behave();
+        a.remote.stall = usual; // a busy computer can take longer than that to send it all
         sync_all(&mut [&mut a, &mut b]).await;
         assert!(read(&b, "big.bin") == last);
     }
