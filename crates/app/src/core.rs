@@ -32,6 +32,8 @@ const NOT_SET: &str = "this device isn't set up yet";
 const BAD_NAME: &str = "the device name can have letters, numbers, spaces, dots and dashes, up to 40 characters";
 const CLOSING: &str = "the program is closing";
 const NOT_HERE: &str = "that is done from the device that stores the files";
+/// The newer version, until it replaces this one.
+pub const UPDATE_DIR: &str = "update";
 const LOST_KEY: &str = "this account can't read the key of your files anymore: type the recovery key";
 
 /// Everything except the panel. It doesn't own the runtime: tasks hold on to it.
@@ -51,6 +53,8 @@ pub struct Core {
     run: Mutex<Option<Arc<Running>>>,
     /// The last answer about the firewall.
     pub firewall: Mutex<Option<(Instant, bool)>>,
+    /// How much of a newer version is here, in hundredths, while it's on its way.
+    pub updating: Mutex<Option<u8>>,
 }
 
 /// What depends on the configuration: it is rebuilt when that changes.
@@ -177,7 +181,40 @@ impl Core {
             saved: Mutex::new(false),
             run: Mutex::new(None),
             firewall: Mutex::new(None),
+            updating: Mutex::new(None),
         })
+    }
+
+    /// The newest version, if there is one newer than this. It's the only time the program
+    /// talks to somebody else's computer, and it's because the person asked.
+    pub async fn newest(&self) -> anyhow::Result<Option<String>> {
+        self.desktop.versions.newest(&self.version).await
+    }
+
+    /// Brings the newest version and leaves it replacing this one.
+    pub async fn get_newest(self: Arc<Self>) -> anyhow::Result<()> {
+        if self.desktop.update.is_none() {
+            bail!("not available on this system");
+        }
+        {
+            let mut updating = lock(&self.updating);
+            if updating.is_some() {
+                bail!("it's already on its way");
+            }
+            *updating = Some(0);
+        }
+        let result = self.closing.clone().run_until_cancelled(self.clone().bring_newest()).await;
+        *lock(&self.updating) = None;
+        result.unwrap_or_else(|| Err(anyhow!(CLOSING)))
+    }
+
+    async fn bring_newest(self: Arc<Self>) -> anyhow::Result<()> {
+        let version = self.newest().await?.context("this is already the newest version")?;
+        let progress = |p: f64| *lock(&self.updating) = Some((p * 100.0) as u8);
+        let program = self.desktop.versions.download(&version, &self.home.join(UPDATE_DIR), &progress).await?;
+        tracing::info!(version, "replacing the program");
+        let core = self.clone();
+        blocking(move || core.desktop.update.as_ref().context("not available on this system")?(program)).await
     }
 
     pub fn config(&self) -> Config {

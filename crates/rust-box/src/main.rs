@@ -30,6 +30,7 @@ struct Args {
     no_tray: bool,
     portable: bool,
     uninstall: bool,
+    update: bool,
     allow: bool,
     version: bool,
 }
@@ -45,6 +46,7 @@ fn main() -> ExitCode {
         .text("lan", &mut args.lan, "own address where other devices are accepted (default: all)")
         .switch("portable", &mut args.portable, "run the program from where it is, without installing")
         .switch("uninstall", &mut args.uninstall, "remove the program from this device")
+        .switch("update", &mut args.update, "replace the installed program with this one, without asking")
         .switch("allow-network", &mut args.allow, "allow connections in Windows Firewall (as administrator)")
         .switch("version", &mut args.version, "show the version")
         .parse();

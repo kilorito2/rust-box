@@ -78,6 +78,9 @@ pub struct Setup {
     pub leaving: bool,
     /// Reports a problem.
     pub bad: bool,
+    /// The person already said yes somewhere else: it starts by itself, and closes if it
+    /// goes well.
+    pub now: bool,
 }
 
 type Opened = Box<dyn Fn(&Window) + Send>;
@@ -125,6 +128,9 @@ impl Setup {
     /// Does the same with Windows' message boxes.
     fn plain(&self) -> (Answer, bool) {
         let mut text = format!("{}\n\n{}", self.ask.title, self.ask.text);
+        if let Some(work) = self.work.as_ref().filter(|_| self.now) {
+            return self.work_plainly(work);
+        }
         let style = match &self.work {
             None if self.bad => MB_OK | MB_ICONERROR,
             None => MB_OK | MB_ICONINFORMATION,
@@ -139,12 +145,16 @@ impl Setup {
             IDCANCEL => return (Answer::Cancel, false),
             _ => {}
         }
-        let Some(work) = &self.work else {
-            return (Answer::Yes, false);
-        };
+        self.work.as_ref().map_or((Answer::Yes, false), |work| self.work_plainly(work))
+    }
+
+    fn work_plainly(&self, work: &Work) -> (Answer, bool) {
         if let Err(e) = work(true, &|_| {}) {
             message_box(DISPLAY_NAME, &format!("{}\n\n{}", self.failed, sentence(&e)), MB_OK | MB_ICONERROR);
             return (Answer::Cancel, false);
+        }
+        if self.now {
+            return (Answer::Cancel, true);
         }
         message_box(DISPLAY_NAME, &format!("{}\n\n{}", self.done.title, self.done.text), MB_OK | MB_ICONINFORMATION);
         (Answer::Yes, true)
@@ -425,7 +435,10 @@ impl<'a> Window<'a> {
             }
             let _ = SetFocus(Some(self.main));
         }
-        self.animate();
+        match self.setup.work.clone().filter(|_| self.setup.now) {
+            Some(work) => self.start(work),
+            None => self.animate(),
+        }
     }
 
     fn run(&self) {
@@ -569,6 +582,9 @@ impl<'a> Window<'a> {
             self.stage.set(Stage::Finished);
             self.done.set(true);
             self.show(&self.setup.done);
+            if self.setup.now {
+                self.finish();
+            }
         } else if !busy && level == target {
             // SAFETY: a call without pointers.
             let _ = unsafe { KillTimer(Some(self.hwnd), ANIMATION_TIMER) };

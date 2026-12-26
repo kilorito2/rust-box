@@ -44,7 +44,7 @@ const USED: &str = "That link was already used. Open the panel from the program'
 type Body = UnsyncBoxBody<Bytes, io::Error>;
 
 const GETS: [&str; 6] = ["/api/state", "/api/files", "/api/versions", "/api/trash", "/api/history", "/api/moment"];
-const POSTS: [&str; 22] = [
+const POSTS: [&str; 24] = [
     "/api/setup",
     "/api/pick-folder",
     "/api/restore",
@@ -67,6 +67,8 @@ const POSTS: [&str; 22] = [
     "/api/disconnect",
     "/api/quit",
     "/api/code",
+    "/api/newest",
+    "/api/update",
 ];
 
 /// The files of the page: address, type and content.
@@ -420,6 +422,12 @@ impl Panel {
             "/api/sync" => core.sync_now(),
             "/api/disconnect" => core.disconnect().await?,
             "/api/quit" => core.quit.ask(),
+            "/api/newest" => {
+                let newest = core.newest().await?;
+                let page = newest.as_ref().map(|v| core.desktop.versions.page(v));
+                return Ok(json!({ "version": newest, "page": page }));
+            }
+            "/api/update" => core.get_newest().await?,
             // Used by a second process to show the panel of the one already open.
             "/api/code" => return Ok(json!({ "url": self.enter_url() })),
             _ => bail!("unknown route"),

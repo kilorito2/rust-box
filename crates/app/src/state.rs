@@ -51,6 +51,10 @@ pub struct State {
     /// `None` = not available.
     autostart: Option<bool>,
     can_pick_folder: bool,
+    /// It can replace itself with a newer version.
+    can_update: bool,
+    /// How much of the newer version is here, in hundredths.
+    updating: Option<u8>,
     /// Only before setting up.
     suggest: Option<Suggested>,
 }
@@ -145,6 +149,8 @@ impl Core {
             skip: cfg.skip.clone(),
             autostart: desktop.autostart.as_ref().and_then(|on| on(()).ok()),
             can_pick_folder: desktop.pick_folder.is_some(),
+            can_update: desktop.update.is_some(),
+            updating: *lock(&self.updating),
             suggest: (cfg.role == Role::Unset).then(|| Suggested { name: device_name(), dir: suggest_dir(), data_dir: self.suggest_data_dir() }),
         }
     }

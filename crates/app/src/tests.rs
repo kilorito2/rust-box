@@ -1,5 +1,5 @@
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -28,7 +28,7 @@ struct Machine {
 }
 
 fn options(home: &Path) -> Options {
-    Options { home: home.to_owned(), panel: "127.0.0.1:0".into(), lan_host: "127.0.0.1".into(), version: "test".into(), desktop: Desktop::default() }
+    Options { home: home.to_owned(), panel: "127.0.0.1:0".into(), lan_host: "127.0.0.1".into(), version: "0.0.1".into(), desktop: Desktop::default() }
 }
 
 impl Machine {
@@ -591,9 +591,9 @@ fn state_before_setting_up() {
     assert!(suggest["name"].is_string() && suggest["dir"].is_string());
     assert_eq!(suggest["dataDir"], json!(a.home.join("server")));
     let want = json!({
-        "version": "test", "os": std::env::consts::OS, "role": "", "device": "", "dir": "", "paused": false,
+        "version": "0.0.1", "os": std::env::consts::OS, "role": "", "device": "", "dir": "", "paused": false,
         "sync": { "phase": "starting", "total": 0, "done": 0, "current": "", "problems": [], "error": "", "held": null, "lastOk": null },
-        "server": null, "host": null, "vault": null, "isFolderMissing": false, "keepDays": 0, "neverHold": false, "skip": [], "autostart": true, "canPickFolder": true, "suggest": null,
+        "server": null, "host": null, "vault": null, "isFolderMissing": false, "keepDays": 0, "neverHold": false, "skip": [], "autostart": true, "canPickFolder": true, "canUpdate": false, "updating": null, "suggest": null,
     });
     assert_eq!(s, want);
     assert_eq!(a.app().summary(), (None, "Not set up yet"));
@@ -674,7 +674,7 @@ fn the_browser_hangs_up_while_setting_up() {
 #[test]
 fn closes_while_linking() {
     // They accept the connection, but never say anything.
-    let silent: Vec<_> = (0..8).map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap()).collect();
+    let silent: Vec<_> = (0..8).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
     let hosts: Vec<_> = silent.iter().map(|l| l.local_addr().unwrap().to_string()).collect();
     let code = rustbox_api::Invite::new(&[7; 32], &hosts).to_string();
     let mut a = Machine::new();
@@ -785,4 +785,48 @@ fn choosing_folders() {
     b.wait("has it again", || b.has("Big/a.txt", "1") && b.has("Big/In/b.txt", "2"));
     assert!(a.gone("Big"));
     a.stop();
+}
+
+/// The button that brings a newer version, against a page of releases on this computer.
+#[test]
+fn updating() {
+    let program = b"MZ the next version";
+    let sum = "44e70844681ced9e471c1b56c8a74fccbac531b8b09276408b5d3de0879fdebc";
+    let page = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", page.local_addr().unwrap());
+    thread::spawn(move || {
+        for conn in page.incoming() {
+            let mut conn = conn.unwrap();
+            let asked: Vec<String> = BufReader::new(&conn).lines().map(Result::unwrap).take_while(|l| !l.is_empty()).collect();
+            let body = match asked[0].split(' ').nth(1).unwrap() {
+                "/list" => {
+                    format!(r#"[{{"tag_name":"v99.1.0","assets":[{{"name":"{0}"}},{{"name":"SHA256SUMS.txt"}}]}}]"#, rustbox_update::PROGRAM).into_bytes()
+                }
+                "/files/download/v99.1.0/SHA256SUMS.txt" => format!("{sum}  {}\n", rustbox_update::PROGRAM).into_bytes(),
+                _ => program.to_vec(),
+            };
+            write!(conn, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+            conn.write_all(&body).unwrap();
+            let _ = conn.shutdown(std::net::Shutdown::Write);
+        }
+    });
+    let got = Arc::new(Mutex::new(None));
+    let kept = got.clone();
+    let replace = move |file: PathBuf| {
+        *lock(&kept) = Some(fs::read(file)?);
+        Ok(())
+    };
+    let versions = rustbox_update::Source::local(&url);
+    let mut a = Machine::with(Desktop { update: Some(Box::new(replace)), versions: versions.clone(), ..Desktop::default() });
+    assert_eq!(a.state()["canUpdate"], true);
+    assert_eq!(a.post("/api/newest", json!({})), json!({ "version": "99.1.0", "page": format!("{url}/files/tag/v99.1.0") }));
+    a.post("/api/update", json!({}));
+    assert_eq!(lock(&got).take().unwrap(), program);
+    assert!(a.home.join("update").exists());
+    a.stop();
+    a.start();
+    assert!(!a.home.join("update").exists(), "it was left behind");
+
+    let b = Machine::with(Desktop { versions, ..Desktop::default() });
+    b.refuse("/api/update", json!({}), "not available");
 }

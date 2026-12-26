@@ -169,8 +169,9 @@ main > * { max-width: 1120px; }
 .unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 /* Controls */
-button { display: inline-block; font: 500 .95rem/1.4 var(--text); padding: 8px 16px; border-radius: 10px; border: 1px solid var(--line); background: var(--field); color: var(--ink); cursor: pointer; }
-button:hover { border-color: var(--edge); }
+a.button { text-decoration: none; }
+button, a.button { display: inline-block; font: 500 .95rem/1.4 var(--text); padding: 8px 16px; border-radius: 10px; border: 1px solid var(--line); background: var(--field); color: var(--ink); cursor: pointer; }
+button:hover, a.button:hover { border-color: var(--edge); }
 button.main { background: var(--main); border-color: transparent; color: var(--on-main); }
 button.main:hover { background: color-mix(in srgb, var(--main) 86%, var(--soft)); }
 button.danger { color: var(--alarm); }

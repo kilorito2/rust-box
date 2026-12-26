@@ -52,6 +52,10 @@ pub struct Desktop {
     pub blocked: Call<(), bool>,
     /// Asks the person for permission to fix it.
     pub unblock: Call<(), ()>,
+    /// Replaces the program with a newer one that was just downloaded: it closes this one.
+    pub update: Call<PathBuf, ()>,
+    /// Where the newer versions are.
+    pub versions: rustbox_update::Source,
 }
 
 /// The startup options.
@@ -85,6 +89,7 @@ impl App {
         let home = config::clean(&std::path::absolute(&options.home)?); // the configuration stores paths derived from this one
         log::private_dir(&home).with_context(|| format!("couldn't create {}", home.display()))?;
         let lock = rustbox_lock::acquire(&home.join("program.lock"))?;
+        let _ = std::fs::remove_dir_all(home.join(core::UPDATE_DIR)); // what the last update left
         let core = Arc::new(Core::new(home, options.lan_host, options.version, options.desktop)?);
         let (panel, listener) = Panel::open(core.clone(), &options.panel)?;
         // It sits in the background all day: two threads are plenty.

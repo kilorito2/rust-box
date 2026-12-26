@@ -812,12 +812,42 @@ function settingsView() {
         h("label", { htmlFor: "pub" }, "Public address"),
         h("div", { class: "with-button" }, pub, button("Save", async () => { await post("/api/settings", { publicHost: pub.value.trim() }); notice("Address saved. It will go in the next codes."); await refresh(); })))],
     h("h2", {}, "Program"),
-    h("div", { class: "actions" }, button("See the logs", () => open("logs")),
+    h("p", { class: "hint" }, "It only looks for new versions when you ask, on its GitHub page."),
+    h("div", { class: "actions" }, button("Look for a new version", lookForUpdate), button("See the logs", () => open("logs")),
       button("Close Rust Box", () => confirmBox("Close Rust Box", host ? "No device syncs until you open it again." : "This device doesn't sync until you open it again.", "Close", async () => { await post("/api/quit"); })),
       button("Disconnect this device", () => confirmBox("Disconnect this device", host
         ? `Your devices stop syncing and you'll have to link them again. No files are deleted: they stay in ${state.dir}, and the main copy in ${host.dataDir}.`
         : `It stops syncing. No files are deleted: they stay in ${state.dir}.`, "Disconnect", async () => { await post("/api/disconnect"); location.hash = "#home"; await refresh(); }), "danger")),
   ];
+}
+
+// Looks for a newer version, only when somebody asks.
+async function lookForUpdate() {
+  const { version, page } = await post("/api/newest");
+  if (!version) return notice("You already have the newest version.");
+  const close = h("button", { type: "button", onclick: () => dialog.close() }, "Not now");
+  const link = h("a", { href: page, target: "_blank", rel: "noreferrer" }, "See what's new");
+  const bar = h("progress", { max: 100, value: 0, hidden: true, "aria-label": "Download" });
+  const text = h("p", { role: "status" }, `You have ${state.version}. `, link);
+  const go = button("Update", async () => {
+    bar.hidden = false;
+    text.replaceChildren("Downloading it from GitHub…");
+    const watch = setInterval(async () => { const now = await get("/api/state").catch(() => null); if (now?.updating) bar.value = now.updating; }, 500);
+    try {
+      await post("/api/update");
+      bar.hidden = true;
+      go.remove();
+      close.remove();
+      text.replaceChildren("Installing it. Rust Box closes and opens again by itself.");
+    } catch (err) {
+      bar.hidden = true;
+      text.replaceChildren(sentence(err.message), " ", link);
+      throw err;
+    } finally { clearInterval(watch); }
+  }, "main");
+  dialog.replaceChildren(h("h2", {}, `Version ${version} is available`), text, bar,
+    h("div", { class: "actions" }, close, state.canUpdate ? go : h("a", { class: "button", href: page, target: "_blank", rel: "noreferrer" }, "Go to the download")));
+  dialog.showModal();
 }
 
 // --- Drawing

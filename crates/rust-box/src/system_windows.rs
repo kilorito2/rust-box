@@ -53,8 +53,12 @@ pub fn features(custom: bool) -> Desktop {
     if !custom {
         let startup = |exe: &Path| Startup { root: CURRENT_USER, exe: exe.to_owned() };
         let same = exe.clone();
-        desktop.autostart = Some(Box::new(move |()| startup(&exe).enabled()));
+        let mine = exe.clone();
+        desktop.autostart = Some(Box::new(move |()| startup(&mine).enabled()));
         desktop.set_autostart = Some(Box::new(move |on| startup(&same).set(on)));
+        if Installer::new(VERSION).is_ok_and(|i| same_path(&exe, &i.exe())) {
+            desktop.update = Some(Box::new(|new| start(&new, &["-update"])));
+        }
     }
     desktop
 }
@@ -78,10 +82,11 @@ pub fn install(args: &Args, home: &Path) -> anyhow::Result<bool> {
     if same {
         return launch(&installer, &[]).map(|()| true);
     }
-    let (answer, finished) = install_window(installed, current, home.to_owned()).run();
+    let now = args.update && installed;
+    let (answer, finished) = Setup { now, ..install_window(installed, current, home.to_owned()) }.run();
     if finished && answer == Answer::Yes {
         launch(&installer, &[])?;
-    } else if finished && installed {
+    } else if installed && (finished || now) {
         launch(&installer, &["-background"])?; // it was closed to update it: syncing goes on
     }
     Ok(installed || finished || answer != Answer::No)
@@ -119,7 +124,11 @@ fn install_window(installed: bool, current: PathBuf, home: PathBuf) -> Setup {
 }
 
 fn launch(installer: &Installer, args: &[&str]) -> anyhow::Result<()> {
-    Command::new(installer.exe()).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    start(&installer.exe(), args)
+}
+
+fn start(exe: &Path, args: &[&str]) -> anyhow::Result<()> {
+    Command::new(exe).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
     Ok(())
 }
 
@@ -156,7 +165,7 @@ fn uninstall(current: PathBuf, home: PathBuf) {
         done: page("Rust Box was uninstalled", &left, "Close", ""),
         failed: "It couldn't be uninstalled completely".into(),
         leaving: true,
-        bad: false,
+        ..Setup::default()
     };
     setup.run();
 }

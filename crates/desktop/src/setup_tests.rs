@@ -259,3 +259,19 @@ fn work_that_panics_is_a_failure() {
     w.click(|w| w.close);
     w.ends(Answer::Cancel, false);
 }
+
+/// The person already said yes in the panel: there is nothing to press unless it fails.
+#[test]
+fn starts_by_itself() {
+    if high_contrast() {
+        return;
+    }
+    Open::new(Setup { now: true, ..install(&Arc::default()) }).ends(Answer::Cancel, true);
+    let switches = Arc::new(Switches::default());
+    switches.fail.store(true, Ordering::SeqCst);
+    let w = Open::new(Setup { now: true, ..install(&switches) });
+    w.until("It couldn't be installed");
+    switches.fail.store(false, Ordering::SeqCst);
+    w.click(|w| w.main);
+    w.ends(Answer::Cancel, true);
+}
