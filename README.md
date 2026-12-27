@@ -33,7 +33,7 @@ Save a file on one computer and it shows up on the others. No account, no subscr
 <tr><td nowrap>🔒&nbsp; <b>Encrypts end to end</b></td><td>On a rented server, contents, names and dates are stored without the server being able to read them.</td></tr>
 <tr><td nowrap>⏪&nbsp; <b>Goes back in time</b></td><td>See the whole folder as it was on another day, and put it back that way on all your devices with one click. It can also be undone.</td></tr>
 <tr><td nowrap>🛑&nbsp; <b>Stops disasters</b></td><td>If a large part of your files is suddenly changed or deleted, by ransomware or by mistake, it asks you before touching the other devices.</td></tr>
-<tr><td nowrap>📱&nbsp; <b>Works with your phone</b></td><td>Scan a code to download files or send photos from the browser of any phone. An [Android app](#the-android-app) with all your files is on its way.</td></tr>
+<tr><td nowrap>📱&nbsp; <b>Works with your phone</b></td><td>An [Android app](#the-android-app) with all your files, which also copies your photos to the computer by itself. On any other phone, scan a code and use the browser.</td></tr>
 <tr><td nowrap>🗂️&nbsp; <b>Fits on small disks</b></td><td>Choose which folders each computer keeps. The others don't notice, and you can bring them back whenever you want.</td></tr>
 <tr><td nowrap>🤝&nbsp; <b>Never picks a winner for you</b></td><td>If two people change the same file at once, both versions stay.</td></tr>
 <tr><td nowrap>🕓&nbsp; <b>Remembers</b></td><td>Deleted files and earlier versions can be restored from the panel.</td></tr>
@@ -112,10 +112,7 @@ It also helps on the computer that stores the main copy, where files otherwise t
 
 <img src="docs/app.png" alt="The Android app: the files, a folder shown as pictures and one of them" width="100%">
 
-> [!NOTE]
-> **The app isn't on the download page yet.** It's finished and will be added to version 0.14 once its signing key is ready. Until then you can [build it yourself](#development), or [scan a code with any phone](#open-files-on-any-phone).
-
-It needs Android 10 or later, with Android System WebView up to date, as it is on any phone with an app store. Install `RustBox.apk`, and on your computer go to **Devices**, **Link another device**, and scan the code.
+It needs Android 10 or later, with Android System WebView up to date, as it is on any phone with an app store. Download `RustBox.apk` from the [Releases](https://github.com/kilorito2/rust-box/releases) page and open it. Android will ask you to allow installing apps from your browser, because it doesn't come from a store. Then, on your computer, go to **Devices**, **Link another device**, and scan the code.
 
 - **All your files, without filling the phone.** They come when you open them. What you mark to keep stays available without a connection, and is updated.
 - **Your photos go to the computer by themselves**, if you turn it on: to `Phone photos`, by month, over Wi-Fi. Nothing is ever deleted from the phone.
