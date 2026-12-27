@@ -14,7 +14,7 @@ The `linux` files run without a window, for example on a server.
 
 - **Go back in time.** Choose a moment and see what was different in the whole folder, or in one inside it. One click puts it back that way on all your devices, and it can be undone.
 - **It stops disasters.** If a large part of your files is suddenly changed or deleted on a device, by ransomware or by mistake, nothing is sent until you answer. It isn't an antivirus: keep one.
-- **An app for Android.** All your files, without filling the phone. It can copy your photos to the computer by itself, and works with the share menu and with other apps. It's new: tell us how it goes on your phone.
+- **An app for Android, very soon.** The panel already mentions it, but it isn't among these files yet: it will be added to this version once its signing key is ready. Meanwhile, any phone can open files by scanning a code.
 - **Choose which folders each computer keeps**, for small disks or for what you don't need there.
 - **Update from the panel.** **Look for a new version**, in **Settings**, downloads it, checks it and installs it. It only looks when you ask.
 - **Any phone, by scanning a code.** Download files or send photos to your computer over your Wi-Fi, without installing anything. The phone's browser will warn that it doesn't know your computer; the panel explains it. It isn't available when the files are on an encrypted server.

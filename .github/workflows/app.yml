@@ -1,0 +1,41 @@
+# Adds the Android app to a release that came out without it. It's started by hand, once
+# scripts/android-key.ps1 has left the key in the secrets.
+name: Add the app
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release to add it to, like v1.2.3
+        required: true
+permissions:
+  contents: write
+
+jobs:
+  app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      TAG: ${{ inputs.tag }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+      - run: rustup toolchain install; rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+      - name: Build
+        shell: pwsh
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if (-not $env:KEYSTORE) { throw 'The key of the app is missing: run scripts/android-key.ps1 first.' }
+          $env:ANDROID_KEYSTORE = Join-Path $env:RUNNER_TEMP 'app.p12'
+          [IO.File]::WriteAllBytes($env:ANDROID_KEYSTORE, [Convert]::FromBase64String($env:KEYSTORE))
+          ./scripts/android.ps1
+      - name: Add it, with its checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir sums && gh release download "$TAG" --pattern SHA256SUMS.txt --dir sums
+          sed -i '/  RustBox\.apk$/d' sums/SHA256SUMS.txt
+          (cd dist && sha256sum RustBox.apk) >> sums/SHA256SUMS.txt
+          gh release upload "$TAG" dist/RustBox.apk sums/SHA256SUMS.txt --clobber

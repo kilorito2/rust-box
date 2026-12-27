@@ -25,8 +25,6 @@ Save a file on one computer and it shows up on the others. No account, no subscr
 
 > [!NOTE]
 > **It's in beta.** It was tested on virtual machines running Windows 11, but on few real networks so far. Start with a test folder.
->
-> This page describes version 0.14, which isn't out yet: the [Releases](https://github.com/kilorito2/rust-box/releases) page may still have an earlier one, without the Android app.
 
 ## What it does
 
@@ -35,7 +33,7 @@ Save a file on one computer and it shows up on the others. No account, no subscr
 <tr><td nowrap>🔒&nbsp; <b>Encrypts end to end</b></td><td>On a rented server, contents, names and dates are stored without the server being able to read them.</td></tr>
 <tr><td nowrap>⏪&nbsp; <b>Goes back in time</b></td><td>See the whole folder as it was on another day, and put it back that way on all your devices with one click. It can also be undone.</td></tr>
 <tr><td nowrap>🛑&nbsp; <b>Stops disasters</b></td><td>If a large part of your files is suddenly changed or deleted, by ransomware or by mistake, it asks you before touching the other devices.</td></tr>
-<tr><td nowrap>📱&nbsp; <b>Works with your phone</b></td><td>An Android app with all your files, which also copies your photos to the computer by itself. On any other phone, scan a code and use the browser.</td></tr>
+<tr><td nowrap>📱&nbsp; <b>Works with your phone</b></td><td>Scan a code to download files or send photos from the browser of any phone. An [Android app](#the-android-app) with all your files is on its way.</td></tr>
 <tr><td nowrap>🗂️&nbsp; <b>Fits on small disks</b></td><td>Choose which folders each computer keeps. The others don't notice, and you can bring them back whenever you want.</td></tr>
 <tr><td nowrap>🤝&nbsp; <b>Never picks a winner for you</b></td><td>If two people change the same file at once, both versions stay.</td></tr>
 <tr><td nowrap>🕓&nbsp; <b>Remembers</b></td><td>Deleted files and earlier versions can be restored from the panel.</td></tr>
@@ -113,6 +111,9 @@ It also helps on the computer that stores the main copy, where files otherwise t
 ## The Android app
 
 <img src="docs/app.png" alt="The Android app: the files, a folder shown as pictures and one of them" width="100%">
+
+> [!NOTE]
+> **The app isn't on the download page yet.** It's finished and will be added to version 0.14 once its signing key is ready. Until then you can [build it yourself](#development), or [scan a code with any phone](#open-files-on-any-phone).
 
 It needs Android 10 or later, with Android System WebView up to date, as it is on any phone with an app store. Install `RustBox.apk`, and on your computer go to **Devices**, **Link another device**, and scan the code.
 
@@ -241,7 +242,7 @@ It's written in Rust, with plain HTML, CSS and JavaScript for the panel. You nee
 | `./scripts/build.ps1` | builds `dist/` for this system, as in a release |
 | `./scripts/android.ps1` | builds `dist/RustBox.apk`. It needs the Android SDK with an NDK, and a JDK, but not Gradle |
 
-To release, set the version in `Cargo.toml` and push a tag like `v0.14.0`: GitHub Actions tests, builds and leaves a draft with the text from `.github/NOTES.md`. `0.x` versions are marked as pre-releases. The Android app is included once the repository has its key: the variable `ANDROID_APP` set to anything, and the secrets `ANDROID_KEYSTORE` (the PKCS #12 file in Base64, with the alias `rustbox`) and `ANDROID_KEYSTORE_PASSWORD`.
+To release, set the version in `Cargo.toml` and push a tag like `v0.14.0`: GitHub Actions tests, builds and leaves a draft with the text from `.github/NOTES.md`. `0.x` versions are marked as pre-releases. The Android app is included once the repository has its key, which `./scripts/android-key.ps1` creates and uploads as secrets. The workflow *Add the app* adds it to a release that came out without it.
 
 <details>
 <summary><b>How the code is organized</b></summary>
