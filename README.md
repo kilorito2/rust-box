@@ -10,7 +10,7 @@
 [![Written in Rust](https://img.shields.io/badge/written%20in-rust-a883ab?style=for-the-badge)](#development)
 [![MIT license](https://img.shields.io/badge/license-MIT-17408c?style=for-the-badge)](LICENSE)
 
-### [⬇&nbsp; Download for Windows](https://github.com/kilorito2/rust-box/releases)
+<a href="https://github.com/kilorito2/rust-box/releases"><img src="docs/download.svg" alt="Download for Windows" width="270"></a>
 
 [Install](#install) &nbsp;•&nbsp; [Where the files live](#where-the-files-live) &nbsp;•&nbsp; [Your own server](#on-a-server-you-dont-trust) &nbsp;•&nbsp; [Limits](#limits) &nbsp;•&nbsp; [Development](#development)
 
@@ -29,16 +29,16 @@ Save a file on one computer and it shows up on the others. No account, no subscr
 ## What it does
 
 <table>
-<tr><td nowrap>⚡&nbsp; <b>Sends only what changed</b></td><td>Changing one byte of a 60 MB file moved 3.5 MB between two devices, up and down, instead of 120 MB.</td></tr>
-<tr><td nowrap>🔒&nbsp; <b>Encrypts end to end</b></td><td>On a rented server, contents, names and dates are stored without the server being able to read them.</td></tr>
-<tr><td nowrap>⏪&nbsp; <b>Goes back in time</b></td><td>See the whole folder as it was on another day, and put it back that way on all your devices with one click. It can also be undone.</td></tr>
-<tr><td nowrap>🛑&nbsp; <b>Stops disasters</b></td><td>If a large part of your files is suddenly changed or deleted, by ransomware or by mistake, it asks you before touching the other devices.</td></tr>
-<tr><td nowrap>📱&nbsp; <b>Works with your phone</b></td><td>An [Android app](#the-android-app) with all your files, which also copies your photos to the computer by itself. On any other phone, scan a code and use the browser.</td></tr>
-<tr><td nowrap>🗂️&nbsp; <b>Fits on small disks</b></td><td>Choose which folders each computer keeps. The others don't notice, and you can bring them back whenever you want.</td></tr>
-<tr><td nowrap>🤝&nbsp; <b>Never picks a winner for you</b></td><td>If two people change the same file at once, both versions stay.</td></tr>
-<tr><td nowrap>🕓&nbsp; <b>Remembers</b></td><td>Deleted files and earlier versions can be restored from the panel.</td></tr>
-<tr><td nowrap>🔋&nbsp; <b>Survives power cuts</b></td><td>A file is never left half written. It was tested with sudden kills in the middle of hundreds of random changes.</td></tr>
-<tr><td nowrap>🪶&nbsp; <b>Takes up little</b></td><td>One <code>.exe</code> of about 13 MB. The main copy is compressed and stores what repeats only once.</td></tr>
+<tr><td nowrap><img src="docs/icons/fast.svg" alt="" width="22" align="absmiddle">&nbsp; <b>Sends only what changed</b></td><td>Changing one byte of a 60 MB file moved 3.5 MB between two devices, up and down, instead of 120 MB.</td></tr>
+<tr><td nowrap><img src="docs/icons/lock.svg" alt="" width="22" align="absmiddle">&nbsp; <b>Encrypts end to end</b></td><td>On a rented server, contents, names and dates are stored without the server being able to read them.</td></tr>
+<tr><td nowrap><img src="docs/icons/back.svg" alt="" width="22" align="absmiddle">&nbsp; <b>Goes back in time</b></td><td>See the whole folder as it was on another day, and put it back that way on all your devices with one click. It can also be undone.</td></tr>
+<tr><td nowrap><img src="docs/icons/stop.svg" alt="" width="22" align="absmiddle">&nbsp; <b>Stops disasters</b></td><td>If a large part of your files is suddenly changed or deleted, by ransomware or by mistake, it asks you before touching the other devices.</td></tr>
+<tr><td nowrap><img src="docs/icons/phone.svg" alt="" width="22" align="absmiddle">&nbsp; <b>Works with your phone</b></td><td>An <a href="#the-android-app">Android app</a> with all your files, which also copies your photos to the computer by itself. On any other phone, scan a code and use the browser.</td></tr>
+<tr><td nowrap><img src="docs/icons/folders.svg" alt="" width="22" align="absmiddle">&nbsp; <b>Fits on small disks</b></td><td>Choose which folders each computer keeps. The others don't notice, and you can bring them back whenever you want.</td></tr>
+<tr><td nowrap><img src="docs/icons/both.svg" alt="" width="22" align="absmiddle">&nbsp; <b>Never picks a winner for you</b></td><td>If two people change the same file at once, both versions stay.</td></tr>
+<tr><td nowrap><img src="docs/icons/trash.svg" alt="" width="22" align="absmiddle">&nbsp; <b>Remembers</b></td><td>Deleted files and earlier versions can be restored from the panel.</td></tr>
+<tr><td nowrap><img src="docs/icons/power.svg" alt="" width="22" align="absmiddle">&nbsp; <b>Survives power cuts</b></td><td>A file is never left half written. It was tested with sudden kills in the middle of hundreds of random changes.</td></tr>
+<tr><td nowrap><img src="docs/icons/small.svg" alt="" width="22" align="absmiddle">&nbsp; <b>Takes up little</b></td><td>One <code>.exe</code> of about 13 MB. The main copy is compressed and stores what repeats only once.</td></tr>
 </table>
 
 ## Install
@@ -140,8 +140,8 @@ Every device has the whole folder. One place also stores the **main copy**, with
 flowchart LR
     subgraph rented["On a rented server"]
         direction LR
-        D["Home PC 🔑"] <--> S["Server<br>can't read anything"]
-        E["Laptop 🔑"] <--> S
+        D["Home PC<br>has the key"] <--> S["Server<br>can't read anything"]
+        E["Laptop<br>has the key"] <--> S
     end
     subgraph own["On one of your computers"]
         direction LR
